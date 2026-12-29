@@ -226,7 +226,9 @@ Either way the iPad receiver app must already be running (listening on port
 9000); the sender reconnects automatically on drops.
 
 One-off commands print their result in the terminal that started them, or to
-`log-<pid>.txt` when there is no console.
+`log-<pid>.txt` when there is no console. Launchers (such as the companion
+GUI) set `ODW_NO_CONSOLE=1` to skip `AttachConsole` and always write
+`log-<pid>.txt`.
 
 `--probe-encoder <width> <height>` picks the encoder for that size the way a
 connection would and feeds it gray frames until a keyframe comes out. It tells

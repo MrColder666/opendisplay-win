@@ -1,5 +1,11 @@
 # Changelog
 
+## [v1.0.1] - 2026-12-29
+
+### 修复
+
+- 一次性命令支持环境变量 `ODW_NO_CONSOLE=1`：设置后跳过 `AttachConsole` 直接写 `log-<pid>.txt`。修复了配套 GUI（非控制台进程）在诊断页运行 `--ble-*` / 其它一次性命令时输出丢失（写入某个祖先控制台屏幕缓冲）甚至退出码异常的问题。
+
 ## [v1.0.0] - 2026-12-29
 
 First versioned release of this fork, building on `martinhoess/opendisplay-win`

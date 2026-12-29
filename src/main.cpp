@@ -186,8 +186,16 @@ int main(int argc, char** argv)
 
     // A one-off answers into the caller's terminal; a sender writes to the log,
     // and a headless one gets its own file so two of them don't truncate each
-    // other's.
-    if (!oneOff || !AttachParentConsole())
+    // other's. Launchers that read log-<pid>.txt (the companion GUI, scripts
+    // that spawn from a non-console process) set ODW_NO_CONSOLE=1 so the answer
+    // never lands in an unrelated console's screen buffer instead.
+    char* noConsole = nullptr;
+    size_t noConsoleLen = 0;
+    const bool forceLogFile =
+        _dupenv_s(&noConsole, &noConsoleLen, "ODW_NO_CONSOLE") == 0 && noConsole &&
+        std::string(noConsole) == "1";
+    free(noConsole);
+    if (!oneOff || forceLogFile || !AttachParentConsole())
         RedirectLogToFile(argc >= 2 ? "log-" + std::to_string(GetCurrentProcessId()) + ".txt" : "log.txt");
 
     SetUnhandledExceptionFilter(CrashLogger);
