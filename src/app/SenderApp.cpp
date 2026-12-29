@@ -1236,6 +1236,12 @@ while (!stopRequested_) {
 
         HelloMsg hello;
         bool gotHello = false;
+        // Bounded wait for the first hello: when an iPad sleeps, iOS's Bonjour
+        // Sleep Proxy still completes the TCP handshake in firmware while the
+        // app gets nothing. Without a recv timeout here we would sit in
+        // ReadFrame() forever on a half-open socket and never redial, even after
+        // the iPad wakes back up. 8s per attempt is generous on Wi-Fi and USB.
+        conn->SetRecvTimeoutMs(8000);
         while (!gotHello && !stopRequested_) {
             auto frame = conn->ReadFrame();
             if (!frame)
@@ -1248,6 +1254,7 @@ while (!stopRequested_) {
                 gotHello = true;
             }
         }
+        conn->SetRecvTimeoutMs(0); // streaming phase uses normal blocking reads
         if (!gotHello) {
             conn->Close();
             if (stopRequested_)

@@ -38,6 +38,9 @@ public:
     // Numeric peer address (with %scope for IPv6 link-local), or "" on error.
     std::string PeerHost() const;
 
+    // Sets SO_RCVTIMEO on the socket (0 restores infinite blocking reads).
+    void SetRecvTimeoutMs(int timeoutMs) const;
+
     // Takes ownership of an already-connected socket (usbmux tunnel).
     static std::optional<Connection> FromSocket(SOCKET s);
 

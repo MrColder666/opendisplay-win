@@ -1,5 +1,11 @@
 # Changelog
 
+## [v1.0.4] - 2026-12-29
+
+### 修复
+
+- 修复 iPad 睡眠/锁屏（Bonjour 睡眠代理代答 TCP 三次握手）导致发送端 TCP 显示 `connected` 却在 `waiting for hello` 永久阻塞、唤醒 iPad 后也无法自动恢复的问题：首条 `hello` 阶段加 8 秒 `SO_RCVTIMEO`，超时自动断开按退避重拨，进入串流后恢复阻塞读。
+
 ## [v1.0.3] - 2026-12-29
 
 ### 新增

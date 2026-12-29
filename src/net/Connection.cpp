@@ -183,6 +183,14 @@ std::optional<Connection> Connection::ConnectHosts(const std::vector<std::string
     return Connection(winner);
 }
 
+void Connection::SetRecvTimeoutMs(int timeoutMs) const
+{
+    if (socket_ == INVALID_SOCKET)
+        return;
+    DWORD ms = timeoutMs > 0 ? static_cast<DWORD>(timeoutMs) : 0;
+    setsockopt(socket_, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&ms), sizeof(ms));
+}
+
 std::string Connection::PeerHost() const
 {
     if (socket_ == INVALID_SOCKET)
