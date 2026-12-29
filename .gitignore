@@ -9,3 +9,5 @@ CMakeUserPresets.json
 __pycache__/
 *.pyc
 *.h264
+
+build_check/

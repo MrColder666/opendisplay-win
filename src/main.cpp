@@ -13,15 +13,34 @@
 
 #include "app/SenderApp.h"
 #include "app/TrayApp.h"
+#include "app/WindowLayout.h"
+#include "display/DisplayBackend.h"
+#include "display/DualScreen.h"
+#include "display/ExistingMonitor.h"
 #include "display/MttVddSettings.h"
 #include "display/PauseOverlay.h"
 #include "display/VirtualDisplay.h"
 #include "encode/H264Encoder.h"
+#include "net/Ble.h"
 #include "net/Mdns.h"
 
 #include "parsec-vdd.h" // VDD_MAX_DISPLAYS, to range-check --remove-display
 
 namespace {
+
+// %APPDATA%\opendisplay-win, created if missing. Same directory the sender
+// keeps its config and logs in.
+std::wstring LocalAppDataDirW()
+{
+    wchar_t* appdata = nullptr;
+    size_t len = 0;
+    if (_wdupenv_s(&appdata, &len, L"APPDATA") != 0 || appdata == nullptr)
+        return L".";
+    std::wstring dir = std::wstring(appdata) + L"\\opendisplay-win";
+    free(appdata);
+    CreateDirectoryW(dir.c_str(), nullptr);
+    return dir;
+}
 
 // Route diagnostics to %APPDATA%\opendisplay-win\log.txt. Under the GUI
 // subsystem there is no console to print to, and a file gives persistent logs
@@ -157,7 +176,13 @@ int main(int argc, char** argv)
                   command == "--dump-mtt-edid" ||
                   command == "--set-mtt-monitor-count" ||
                   command == "--teardown-mtt-vdd" || command == "--ensure-mtt-vdd" ||
-                  command == "--probe-encoder";
+                  command == "--probe-encoder" || command == "--preflight" ||
+                  command == "--list-screens" || command == "--dual-screen" ||
+                  command == "--restore-topology" || command == "--snapshot-windows" ||
+                  command == "--restore-windows" || command == "--send-window-to-ipad" ||
+                  command == "--tile-ipad-windows" || command == "--recall-ipad-windows" ||
+                  command == "--ble-self-test" || command == "--ble-scan" ||
+                  command == "--ble-probe" || command == "--ble-command";
 
     // A one-off answers into the caller's terminal; a sender writes to the log,
     // and a headless one gets its own file so two of them don't truncate each
@@ -274,6 +299,83 @@ int main(int argc, char** argv)
             printf("%s  %s  host=%s port=%u id=%s\n", receiver.address.c_str(), receiver.instance.c_str(),
                    receiver.host.c_str(), receiver.port, receiver.id.c_str());
         rc = ok ? 0 : 1;
+    } else if (command == "--ble-self-test") {
+        // B1-B4 pure parsers (endpoint, advertisement payload, RSSI labels, HID
+        // frames) plus a radio check. Needs no iPad and no scanning.
+        const bool ok = od::BleSelfCheck();
+        const bool radio = od::BleRadioAvailable();
+        printf("ble radio: %s\n", radio ? "available (BLE supported)" : "not available / unsupported");
+        rc = ok ? 0 : 1;
+    } else if (command == "--ble-scan") {
+        // B1 + B4: passive BLE discovery and RSSI proximity. Arguments are
+        // optional: --ble-scan [seconds]. Defaults to 8s, range 1..120s.
+        const bool ok = od::BleSelfCheck();
+        int seconds = 8;
+        if (argc >= 3)
+            seconds = atoi(argv[2]);
+        if (seconds < 1)
+            seconds = 1;
+        if (seconds > 120)
+            seconds = 120;
+        const bool radio = od::BleRadioAvailable();
+        printf("ble radio: %s\n", radio ? "available" : "not available / unsupported");
+        if (!radio) {
+            printf("no Bluetooth LE radio on this PC - BLE discovery is unavailable here\n");
+            rc = 1;
+        } else {
+            const auto devices = od::BleScan(seconds * 1000);
+            size_t ours = 0;
+            for (const auto& d : devices) {
+                if (d.serviceMatch)
+                    ++ours;
+                printf("%s  name=%s  rssi=%d avg=%d (%s) samples=%d  service=%d  endpoint=%s  id=%s\n",
+                       od::BleFormatAddress(d.address).c_str(), d.name.c_str(), d.rssi, d.rssiAvg,
+                       d.DistanceLabel().c_str(), d.samples, d.serviceMatch ? 1 : 0,
+                       d.endpoint.empty() ? "-" : d.endpoint.c_str(),
+                       d.id.empty() ? "-" : d.id.c_str());
+            }
+            printf("ble scan (%ds): %d device(s), %d advertising the OpenDisplay service\n", seconds,
+                   static_cast<int>(devices.size()), static_cast<int>(ours));
+            rc = ok ? 0 : 1;
+        }
+    } else if (command == "--ble-probe") {
+        // B2: read Endpoint / DeviceId over GATT from one Bluetooth address.
+        uint64_t addr = 0;
+        if (argc < 3 || !od::BleParseAddress(argv[2], addr)) {
+            printf("usage: --ble-probe <bluetooth-address, e.g. AA:BB:CC:DD:EE:FF>\n");
+            rc = 2;
+        } else {
+            const auto info = od::BleReadDeviceInfo(addr, 15000);
+            printf("ble probe %s: ok=%d endpoint=%s id=%s token_len=%d\n", argv[2], info.ok ? 1 : 0,
+                   info.endpoint.empty() ? "-" : info.endpoint.c_str(),
+                   info.id.empty() ? "-" : info.id.c_str(), static_cast<int>(info.token.size()));
+            if (!info.ok)
+                printf("error: %s\n", info.error.c_str());
+            rc = info.ok ? 0 : 1;
+        }
+    } else if (command == "--ble-command") {
+        // B3: write a control frame to the Command characteristic. Command is
+        // ASCII ("wake", "reconnect", "ping") or "hex:0101FF00..." for raw frames.
+        uint64_t addr = 0;
+        if (argc < 4 || !od::BleParseAddress(argv[2], addr)) {
+            printf("usage: --ble-command <bluetooth-address> <wake|reconnect|ping|hex:...>\n");
+            rc = 2;
+        } else {
+            const std::string arg = argv[3];
+            std::vector<uint8_t> payload;
+            if (arg.rfind("hex:", 0) == 0) {
+                std::string hex = arg.substr(4);
+                for (size_t i = 0; i + 1 < hex.size(); i += 2)
+                    payload.push_back(static_cast<uint8_t>(strtoul(hex.substr(i, 2).c_str(), nullptr, 16)));
+            } else {
+                payload.assign(arg.begin(), arg.end());
+            }
+            std::string err;
+            const bool ok = !payload.empty() && od::BleSendCommand(addr, payload, err, 15000);
+            printf("ble command to %s (%s): %s\n", od::BleFormatAddress(addr).c_str(), arg.c_str(),
+                   ok ? "sent" : ("failed: " + err).c_str());
+            rc = ok ? 0 : 1;
+        }
     } else if (argc >= 4 && std::string(argv[1]) == "--register-resolution") {
         // Elevated one-off: register a custom resolution (+ its rotation) so the
         // virtual monitor can use it. Invoked by the self-elevate path or by hand.
@@ -334,10 +436,112 @@ int main(int argc, char** argv)
         printf("probe %ux%u: %ls, %s\n", w, h, encoder.IsConfigured() ? encoder.MftName().c_str() : L"no encoder",
                keyframe ? "keyframe out" : "no keyframe");
         rc = keyframe ? 0 : 1;
+    } else if (command == "--preflight") {
+        // C7: everything a connection needs, checked without an iPad - display
+        // driver, an attached head, and an H.264 encoder for BOTH orientations
+        // of the panel (R1/R3 make rotation a swap, so both must be encodable).
+        uint32_t w = 2360, h = 1640;
+        (void)ParseHelloSizeArgs(argc, argv, 2, w, h);
+        const od::DisplayBackendSelection sel = od::SelectDisplayBackend("auto");
+        printf("driver: %s (%s)%s%s\n", od::DisplayBackendName(sel.kind), sel.automatic ? "auto" : "selected",
+               sel.driverInstalled ? "" : " MISSING: ", sel.problem.c_str());
+        od::ExistingMonitor mon{};
+        const bool head = od::FindMttVirtualMonitor(mon);
+        printf("mtt head: %s\n", head ? "attached" : "not attached (a connect attaches it)");
+        bool encOk = true;
+        for (int i = 0; i < 2; ++i) {
+            const uint32_t pw = (i ? h : w) & ~1u;
+            const uint32_t ph = (i ? w : h) & ~1u;
+            od::H264Encoder probe;
+            const bool ok = probe.Configure(pw, ph);
+            printf("encoder %ux%u: %ls (%s)\n", pw, ph,
+                   probe.IsConfigured() ? probe.MftName().c_str() : L"none", ok ? "ok" : "FAILED");
+            encOk = encOk && ok;
+        }
+        rc = (sel.driverInstalled && encOk) ? 0 : 1;
     } else if (argc >= 2 && std::string(argv[1]) == "--cleanup-monitors") {
         // Explicit one-off: drop phantom virtual monitors from earlier runs.
         int n = od::VirtualDisplay::CleanupGhostMonitors();
         printf("removed %d leftover virtual monitor(s)\n", n);
+    } else if (argc >= 2 && std::string(argv[1]) == "--list-screens") {
+        // Every path the display stack could use, with what it currently is.
+        for (const od::ScreenPath& sp : od::EnumerateScreenPaths()) {
+            if (!sp.active && !sp.available && !sp.isMtt)
+                continue;
+            printf("%-9s src=%u tgt=%u tech=0x%x %s%s %ux%u @(%ld,%ld)\n", sp.active ? "active" : "-", sp.sourceId,
+                   sp.targetId, sp.tech, sp.isMtt ? "ipad " : "", sp.isInternal ? "internal" : "output",
+                   sp.srcW ? sp.srcW : sp.tgtW, sp.srcH ? sp.srcH : sp.tgtH, sp.posX, sp.posY);
+        }
+        const od::DualScreenState st = od::QueryDualScreenState();
+        printf("primary %ux%u dpi=%d | ipad %s (%s) side=%s dpi=%d\n", st.primaryRect.right - st.primaryRect.left,
+               st.primaryRect.bottom - st.primaryRect.top, st.primaryDpi, st.ipadPresent ? "present" : "absent",
+               st.ipadClonedWithPhysical ? "CLONED with a real screen" : (st.ipadExtended ? "extended" : "?"),
+               od::SideName(st.side), st.ipadDpi);
+        if (!st.detail.empty())
+            printf("note: %s\n", st.detail.c_str());
+    } else if (argc >= 3 && std::string(argv[1]) == "--dual-screen") {
+        // Place the iPad head as a real extension on the left/right of the
+        // primary screen. "off" only reports - it never tears the desktop down.
+        od::IpadSide side = od::IpadSide::Off;
+        if (!od::ParseSide(argv[2], side)) {
+            printf("usage: --dual-screen <left|right|off>\n");
+            rc = 2;
+        } else {
+            const std::wstring snap = LocalAppDataDirW() + L"\\topology.snapshot";
+            const bool saved = od::SaveTopologySnapshot(snap);
+            std::string detail;
+            const bool ok = od::ApplyDualScreenLayout(side, &detail);
+            printf("dual-screen %s: %s (%s)%s\n", od::SideName(side), ok ? "ok" : "failed", detail.c_str(),
+                   saved ? ", previous topology saved" : "");
+            rc = ok ? 0 : 1;
+        }
+    } else if (argc >= 2 && std::string(argv[1]) == "--restore-topology") {
+        std::string detail;
+        const bool ok = od::RestoreTopologySnapshot(LocalAppDataDirW() + L"\\topology.snapshot", &detail);
+        printf("restore topology: %s (%s)\n", ok ? "ok" : "failed", detail.c_str());
+        rc = ok ? 0 : 1;
+    } else if (argc >= 2 && (std::string(argv[1]) == "--snapshot-windows" ||
+                             std::string(argv[1]) == "--restore-windows" ||
+                             std::string(argv[1]) == "--send-window-to-ipad" ||
+                             std::string(argv[1]) == "--tile-ipad-windows" ||
+                             std::string(argv[1]) == "--recall-ipad-windows")) {
+        const od::DualScreenState st = od::QueryDualScreenState();
+        if (!st.ipadPresent) {
+            printf("no iPad head on the desktop - nothing to do\n");
+            rc = 1;
+        } else {
+            const std::wstring file = LocalAppDataDirW() + L"\\windows.snapshot";
+            if (command == "--snapshot-windows") {
+                const od::WindowSnapshot snap = od::TakeSnapshot(st.ipadRect);
+                const bool ok = od::SaveSnapshot(file, snap);
+                printf("snapshot: %zu window(s), %s\n", snap.entries.size(), ok ? "saved" : "save failed");
+                rc = ok ? 0 : 1;
+            } else if (command == "--restore-windows") {
+                od::WindowSnapshot snap;
+                if (!od::LoadSnapshot(file, snap)) {
+                    printf("no window snapshot saved\n");
+                    rc = 1;
+                } else {
+                    const int n = od::RestoreSnapshot(snap, st.ipadRect, st.primaryRect);
+                    printf("restored %d window(s)\n", n);
+                    rc = 0;
+                }
+            } else if (command == "--tile-ipad-windows") {
+                const int n = od::TileWindowsOnIpad(st.ipadRect);
+                printf("arranged %d window(s) on the iPad screen\n", n);
+                rc = 0;
+            } else if (command == "--recall-ipad-windows") {
+                const int n = od::RecallWindowsFromIpad(st.ipadRect, st.primaryRect);
+                printf("brought %d window(s) back to the main screen\n", n);
+                rc = 0;
+            } else {
+                const bool toIpad = argc < 3 || std::string(argv[2]) != "main";
+                const bool ok = od::SendWindowToIpad(nullptr, st.ipadRect, st.primaryRect, toIpad);
+                printf("sent the foreground window to the %s screen: %s\n", toIpad ? "iPad" : "main",
+                       ok ? "ok" : "failed");
+                rc = ok ? 0 : 1;
+            }
+        }
     } else if (argc >= 2) {
         // Headless CLI mode: stream to the given IP until killed (handy for
         // testing/scripting; logging goes to the inherited/redirected stdout).

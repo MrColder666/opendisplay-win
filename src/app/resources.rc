@@ -71,3 +71,31 @@ BEGIN
     DEFPUSHBUTTON   "OK", IDOK, 224, 276, 50, 14
     PUSHBUTTON      "Cancel", IDCANCEL, 282, 276, 50, 14
 END
+
+// Version resource so Explorer's Properties page and the GUI report v1.0.0.
+1 VERSIONINFO
+FILEVERSION     1,0,0,0
+PRODUCTVERSION  1,0,0,0
+FILEFLAGSMASK   VS_FFI_FILEFLAGSMASK
+FILEFLAGS       0
+FILEOS          VOS_NT_WINDOWS32
+FILETYPE        VFT_APP
+FILESUBTYPE     VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", "opendisplay-win contributors"
+            VALUE "FileDescription", "OpenDisplay Windows sender (dual-screen layout, rotation and link improvements, optional BLE fallback)"
+            VALUE "FileVersion", "1.0.0.0"
+            VALUE "ProductName", "opendisplay-win"
+            VALUE "ProductVersion", "1.0.0.0"
+            VALUE "OriginalFilename", "opendisplay-win.exe"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

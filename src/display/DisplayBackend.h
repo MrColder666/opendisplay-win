@@ -63,10 +63,24 @@ public:
     // Current refresh of the head (cursor thread cadence); 60 if unknown.
     uint32_t RefreshHz() const;
 
-    // Windows rotated the head: MTT forces it back to the hello landscape,
-    // Parsec adopts the rotation (upstream behaviour).
+    // Windows rotated the head: MTT used to force it back to the hello
+    // landscape. Since R4 both backends adopt the orientation - a portrait
+    // hello (or a portrait head the user set in Display Settings) is honoured,
+    // and only a driver that genuinely has no such surface falls back (loudly,
+    // never silently).
     virtual bool KeepsHelloLandscape() const = 0;
     virtual bool ForceMode(uint32_t width, uint32_t height, uint32_t hz) = 0;
+
+    // Present a surfaceW x surfaceH desktop (orientation-aware, R2). `how`
+    // receives a short description of the path taken ("already current",
+    // "rotated in place", "mode switch", ...) for the log. MTT rotates in
+    // place and falls back to a registered portrait mode (R1); Parsec switches
+    // its custom mode.
+    virtual bool EnsureSurface(uint32_t surfaceW, uint32_t surfaceH, uint32_t fps, std::string* how) = 0;
+
+    // True when the backend can rotate the head with the orientation flag
+    // instead of changing its mode (no config rewrite, no reload, no UAC).
+    virtual bool RotatesInPlace() const = 0;
 
     // Head left on a foreign size: Parsec rebuilds once (another sender
     // changed the shared custom mode - upstream), MTT only logs.

@@ -208,13 +208,26 @@ POINT InputInjector::ScreenPoint(double nx, double ny) const
     // left of or above the primary is negative there, and Windows drops such
     // frames without an error (InjectSyntheticPointerInput still returns TRUE).
     // A touch on the padding strip still lands on the desktop's edge.
+    //
+    // R6: the rect is written by the capture loop (rotation) while this runs on
+    // the reader thread, so take the lock for the whole read.
+    RECT rect{};
+    {
+        std::lock_guard<std::mutex> lock(rectMutex_);
+        rect = monitorRect_;
+    }
+    // R6: a transposed encode means the picture left the encoder turned; the
+    // receiver's normalized point is in that frame, so turn it back first.
+    if (contentTransposed_.load()) {
+        const double t = nx;
+        nx = ny;
+        ny = t;
+    }
     nx = (std::min)(nx / contentFx_.load(), 1.0);
     ny = (std::min)(ny / contentFy_.load(), 1.0);
     POINT pt;
-    pt.x = monitorRect_.left + std::lround(nx * (monitorRect_.right - monitorRect_.left)) -
-           GetSystemMetrics(SM_XVIRTUALSCREEN);
-    pt.y = monitorRect_.top + std::lround(ny * (monitorRect_.bottom - monitorRect_.top)) -
-           GetSystemMetrics(SM_YVIRTUALSCREEN);
+    pt.x = rect.left + std::lround(nx * (rect.right - rect.left)) - GetSystemMetrics(SM_XVIRTUALSCREEN);
+    pt.y = rect.top + std::lround(ny * (rect.bottom - rect.top)) - GetSystemMetrics(SM_YVIRTUALSCREEN);
     return pt;
 }
 

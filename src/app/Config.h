@@ -68,6 +68,22 @@ struct Config {
     std::string wifiEncodeMode = "dynamic";
     std::string wifiEncodePreset = "speed";
 
+    // Dual-screen layout for the "PC main screen + portrait iPad" setup:
+    // "off" leaves the desktop topology alone, "left"/"right" places the
+    // virtual head as a real extension on that side of the primary screen.
+    std::string ipadSide = "off";
+
+    // Put windows that were on the iPad head back after a reconnect.
+    bool restoreWindows = true;
+    // Hide the taskbar strip on the iPad head (portrait screens lose a lot of
+    // height to it, and a taskbar on the side screen is rarely wanted).
+    bool hideTaskbarOnIpad = true;
+
+    // Optional Bluetooth LE discovery/signalling fallback (B1/B2). Off by
+    // default: the iPad receiver must run a BLE service to be found. Video
+    // never travels over Bluetooth.
+    bool bleDiscovery = false;
+
     // Entry `index` takes its id from the Wi-Fi hello: no id yet (typed-in
     // address) or one learned that way.
     bool IdFollowsHello(size_t index) const

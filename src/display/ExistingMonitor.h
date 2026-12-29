@@ -46,11 +46,45 @@ bool EnsureMonitorRefresh(const std::wstring& deviceName, uint32_t fps);
 
 // Best-effort: set resolution + DMDO_DEFAULT (landscape) so DXGI capture
 // matches hello WxH. Used on first hello / portrait-swap recovery only.
+// Orientation-aware since R2: a portrait surface (height > width) is applied
+// with DMDO_90 instead of being forced back to landscape.
 bool EnsureMonitorMode(const std::wstring& deviceName, uint32_t width, uint32_t height,
                        uint32_t fps);
 
 // Leave resolution alone; only set DMDO_DEFAULT if orientation is wrong.
 bool EnsureMonitorLandscapeOrientation(const std::wstring& deviceName);
+
+// ---- Orientation-aware surface control (R2) --------------------------------
+//
+// Windows keeps orientation as a flag *on top of* a mode, so presenting a
+// portrait desktop is a rotation, not a mode change: no vdd_settings.xml /
+// user_edid.bin rewrite, no driver reload, no UAC, and tens of milliseconds
+// instead of seconds. dmPelsWidth/dmPelsHeight are always the surface the
+// desktop presents (portrait => height > width), which is exactly what
+// EnumDisplaySettings(ENUM_CURRENT_SETTINGS) reports back.
+
+// Surface + orientation flag a device presents right now.
+bool QueryMonitorSurface(const std::wstring& deviceName, uint32_t& surfaceW, uint32_t& surfaceH,
+                         DWORD& orientation);
+
+// True when the device's mode table can present w x h (the native form and
+// its rotation both count).
+bool MonitorOffersSurface(const std::wstring& deviceName, uint32_t w, uint32_t h);
+
+// Apply one explicit orientation flag on top of a mode. Returns true when the
+// device already presents exactly that surface + orientation + refresh (zero
+// cost) or when the apply succeeded.
+bool EnsureMonitorModeOriented(const std::wstring& deviceName, uint32_t width, uint32_t height, uint32_t fps,
+                               DWORD orientation);
+
+// Present a surfaceW x surfaceH desktop. Tries, in order:
+//   1. already there                      -> true, no display change at all
+//   2. rotation flag only (transpose)     -> R2 fast path, no mode change
+//   3. a mode that presents that surface  -> R1 fallback for drivers that
+//                                            refuse the rotation flag
+// `how` (optional) receives a short description of the path taken, for the log.
+bool EnsureMonitorSurface(const std::wstring& deviceName, uint32_t surfaceW, uint32_t surfaceH, uint32_t fps,
+                          bool allowModeSwitch, std::string* how = nullptr);
 
 // Best-effort: unplug a GDI device from the desktop (zeroed mode + apply).
 // Used when MTT settings count=0 still leaves a head attached after reload.

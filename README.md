@@ -177,6 +177,39 @@ Quit. Config is saved to `%APPDATA%\opendisplay-win\config.json`; a log goes to
 `log.txt` next to it, with each line tagged by the iPad it belongs to, and the
 previous run's log is kept as `log.prev.txt`.
 
+### iPad screen (main screen + portrait iPad)
+
+The **iPad screen** submenu makes the virtual head a real extension of the main
+screen instead of a clone of it - the layout most people want with a laptop
+panel next to a portrait iPad:
+
+* **iPad on the right / on the left** places the head flush against that edge
+  of the main screen, top aligned, with a desktop source of its own. The main
+  screen is never resized and no physical output is ever switched off; the
+  previous topology is saved first and can be put back with
+  `--restore-topology`. The choice is remembered in `ipadSide` and re-applied
+  after a reconnect, after a display change, and when the head comes back
+  cloned or on the wrong side.
+* **Leave the desktop as it is** stops the sender from arranging anything.
+* **Hide the taskbar on the iPad screen** (on by default) auto-hides the
+  taskbar strip on the head, which costs a portrait screen a lot of height.
+* **Send the active window to the iPad / to the main screen** moves the
+  foreground window across. Only the position is set: Windows rescales a window
+  that crosses a scale boundary by itself, and the window is put back exactly
+  where it was when it is sent home.
+* **Arrange the windows on the iPad** tiles whatever is on the head - one
+  window fills it, two split it, more share it (top to bottom on a portrait
+  head, side by side on a landscape one).
+* **Bring every window back to the main screen** and **Put windows back where
+  they were** undo and replay the layout; positions are snapshotted while the
+  head is on the desktop, so a head that disappears and comes back (rotated or
+  not) gets its windows back.
+
+The same operations are available as one-off commands:
+`--list-screens`, `--dual-screen <left|right|off>`, `--restore-topology`,
+`--snapshot-windows`, `--restore-windows`, `--send-window-to-ipad [main]`,
+`--tile-ipad-windows`, `--recall-ipad-windows`.
+
 ```
 build\Release\opendisplay-win.exe
 ```
@@ -226,6 +259,72 @@ added, so only run this while the senders are stopped:
 ```
 build\Release\opendisplay-win.exe --remove-display 1
 ```
+
+### Optional Bluetooth LE discovery and fallback (B1–B4)
+
+Bluetooth is **never** a video transport (BLE carries ~1–2 Mbps; H.264 needs
+tens of Mbps). It is an optional discovery / signalling supplement for networks
+where Bonjour cannot reach the iPad (AP isolation, guest Wi-Fi). It is **off by
+default** (`"bleDiscovery": false` in `config.json`; toggle in the companion
+GUI's Settings → 蓝牙补充通道).
+
+When enabled and an entry has a known `deviceIds` entry, a failed TCP dial and
+a failed mDNS re-resolution also trigger a throttled (once per minute, 4 s
+window) BLE lookup:
+
+1. Passive scan for advertisements carrying our service UUID, or an endpoint
+   encoded in service data (`AD type 0x21`) or manufacturer data (`'OD' 0x01
+   "ip:port|token|id"`), or a device matching our GATT service UUID.
+2. GATT read of `Endpoint` (`ip:port`) and `DeviceId` over the air; only when
+   `DeviceId` matches the sender's own `deviceIds[i]` is the address adopted
+   (saved back to `config.json`, so the tray and future runs follow).
+
+BLE control frames (`Command` characteristic) provide a reverse-control
+fallback when the Wi-Fi control path is unavailable, such as a sleeping iPad:
+ASCII `wake` / `reconnect` / `ping`, or binary pointer (`0x01`) and keyboard
+(`0x02`) frames. They are exposed through `--ble-command`.
+
+**Hard prerequisite:** the iPad side must run a BLE service with this contract
+(standard OpenDisplay receivers do not, so today this is a Windows-side
+capability waiting on an iPad companion build):
+
+| Item | UUID / format |
+| --- | --- |
+| GATT service | `a34e2c10-7d5b-4f9a-8e21-6b0c9d4e5f01` |
+| `Endpoint` (read/notify) | `a34e2c10-7d5b-4f9a-8e21-6b0c9d4e5f02`, UTF-8 `ip:port` |
+| `Token` (read, reserved) | `a34e2c10-7d5b-4f9a-8e21-6b0c9d4e5f03`, UTF-8 token |
+| `DeviceId` (read) | `a34e2c10-7d5b-4f9a-8e21-6b0c9d4e5f04`, UTF-8 id (same as mDNS TXT `id=`) |
+| `Command` (write) | `a34e2c10-7d5b-4f9a-8e21-6b0c9d4e5f05` — `wake`/`reconnect`/`ping`, or `0x01, buttons, xLo, xHi, yLo, yHi` (pointer 0–65535), `0x02, modifiers, keycode` (USB HID usage) |
+
+One-off commands (usable from a terminal or the companion GUI's **诊断** page):
+
+```
+build\Release\opendisplay-win.exe --ble-self-test
+build\Release\opendisplay-win.exe --ble-scan [seconds]
+build\Release\opendisplay-win.exe --ble-probe <AA:BB:CC:DD:EE:FF>
+build\Release\opendisplay-win.exe --ble-command <AA:BB:CC:DD:EE:FF> <wake|reconnect|ping|hex:...>
+```
+
+`--ble-self-test` checks all pure parsers and reports whether a BLE-capable
+adapter is present; `--ble-scan` prints each device's RSSI, smoothed RSSI and
+coarse proximity (`near` / `room` / `far` / `edge`) plus whether it advertises
+our service UUID.
+
+### Companion GUI (liquid glass, Rust + egui)
+
+A separate companion GUI lives in the sibling directory `../opendisplay-win-gui`
+(built with `cargo build --release`, producing
+`opendisplay-win-gui.exe`). It wraps this sender without replacing it: in
+**companion mode** it watches the official tray sender's logs and config while
+the tray keeps running; in **managed mode** it launches headless senders itself.
+
+Features: five pages (**设备** device cards with inline reasons and bitrate/encoder
+metrics, **附近** mDNS discovery plus manual add, **设置** quality, transport,
+dual-screen layout and the BLE fallback switch, **日志** live tail with device
+filter, **诊断** one-off commands including `--ble-*` and process supervision),
+a system tray icon, `Ctrl+K` command palette, first-run wizard, restart banner
+and close-to-tray. `--ble-*` commands are invoked through `--ble-scan` with a
+60-second timeout.
 
 ## Testing without an iPad
 

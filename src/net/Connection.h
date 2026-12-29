@@ -36,13 +36,15 @@ public:
     // disconnect/socket error.
     std::optional<std::vector<uint8_t>> ReadFrame();
 
-    // Sends payload as one framed message (length prefix + payload written as
-    // a single send() call per short write loop). Returns false on error.
-    // Sends the whole frame or fails — never a partial write on the wire
-    // (sends are blocking, so a real error is the only way this stops early),
-    // which is what keeps the receiver's length-prefixed framing in sync.
-    // Safe to call from several threads (capture loop, cursor thread): frames
-    // are serialized whole, so they never interleave on the wire.
+    // Sends payload as one framed message. Since C1 the 4-byte length prefix
+    // and the payload go out in a single WSASend (two WSABUF entries, no copy),
+    // so Nagle-disabled TCP never splits the prefix from the first bytes of an
+    // access unit. Returns false on error. Sends the whole frame or fails —
+    // never a partial write on the wire (sends are blocking, so a real error is
+    // the only way this stops early), which is what keeps the receiver's
+    // length-prefixed framing in sync.
+    // Safe to call from several threads (capture loop, cursor thread, keepalive
+    // thread): frames are serialized whole, so they never interleave on the wire.
     bool SendFrame(const uint8_t* data, uint32_t size);
 
     // Returns true if the socket can accept data now (send buffer has room).

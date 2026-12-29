@@ -155,26 +155,32 @@ std::string FormatResolutionBlock(uint32_t w, uint32_t h, uint32_t hz)
     return buf;
 }
 
-// Landscape-only modes @ 60 Hz (and any explicit m.hz); de-dupe.
-// Portrait is Windows Display orientation — listing both WxH and HxW fought
-// hello vs DXGI and made "Keep" resolution useless under mode forcing.
-std::vector<ModeKey> ExpandWanted(const std::vector<MttMode>& wanted)
+// Modes to write into <resolutions>, both orientations when asked (R1).
+// `bothOrientations` = false keeps the pre-R1 landscape-only list for callers
+// that must not grow the mode table.
+std::vector<ModeKey> ExpandWanted(const std::vector<MttMode>& wanted, bool bothOrientations = true)
 {
     std::vector<ModeKey> keys;
     auto add = [&](uint32_t w, uint32_t h, uint32_t hz) {
         if (w == 0 || h == 0 || hz == 0)
             return;
-        if (h > w)
-            std::swap(w, h); // store landscape only
         ModeKey k{w, h, hz};
         if (std::find(keys.begin(), keys.end(), k) == keys.end())
             keys.push_back(k);
     };
     for (const MttMode& m : wanted) {
         const uint32_t hz = m.hz ? m.hz : 60u;
-        add(m.width, m.height, hz);
-        if (hz != 60u)
-            add(m.width, m.height, 60u);
+        uint32_t w = m.width, h = m.height;
+        if (!bothOrientations && h > w)
+            std::swap(w, h); // landscape only
+        add(w, h, hz);
+        if (bothOrientations && w != h)
+            add(h, w, hz); // the rotation, so a portrait surface needs no rewrite
+        if (hz != 60u) {
+            add(w, h, 60u);
+            if (bothOrientations && w != h)
+                add(h, w, 60u);
+        }
     }
     return keys;
 }
@@ -666,6 +672,9 @@ struct MttTopology {
     uint32_t width = 0;
     uint32_t height = 0;
     uint32_t hz = 0;
+    // DEVMODE.dmDisplayOrientation the surface was saved with (R2). Absent in
+    // files written before R1 -> 0 = DMDO_DEFAULT.
+    uint32_t orientation = 0;
     std::string deviceId;
     bool valid = false;
 };
@@ -678,10 +687,11 @@ bool LoadTopologyFile(MttTopology& out)
     int x = 0, y = 0;
     if (!JsonReadIntField(body, "x", x) || !JsonReadIntField(body, "y", y))
         return false;
-    uint32_t w = 0, h = 0, hz = 0;
+    uint32_t w = 0, h = 0, hz = 0, orient = 0;
     (void)JsonReadU32Field(body, "width", w);
     (void)JsonReadU32Field(body, "height", h);
     (void)JsonReadU32Field(body, "hz", hz);
+    (void)JsonReadU32Field(body, "orientation", orient);
     std::string id;
     (void)JsonReadStringField(body, "deviceId", id);
     out = {};
@@ -690,6 +700,7 @@ bool LoadTopologyFile(MttTopology& out)
     out.width = w;
     out.height = h;
     out.hz = hz;
+    out.orientation = orient;
     out.deviceId = std::move(id);
     out.valid = true;
     return true;
@@ -706,6 +717,7 @@ bool WriteTopologyFile(const MttTopology& t)
        << "  \"width\": " << t.width << ",\n"
        << "  \"height\": " << t.height << ",\n"
        << "  \"hz\": " << t.hz << ",\n"
+       << "  \"orientation\": " << t.orientation << ",\n"
        << "  \"deviceId\": \"";
     for (char c : t.deviceId) {
         if (c == '\\')
@@ -1228,6 +1240,15 @@ bool ModeOffered(const std::vector<MttMode>& offered, uint32_t w, uint32_t h)
     return false;
 }
 
+// Orientation-exact variant: only a mode that presents exactly w x h counts.
+bool ModeOfferedExact(const std::vector<MttMode>& offered, uint32_t w, uint32_t h)
+{
+    for (const MttMode& m : offered)
+        if (m.width == w && m.height == h)
+            return true;
+    return false;
+}
+
 } // namespace
 
 std::vector<MttMode> MttModesForHello(uint32_t helloW, uint32_t helloH)
@@ -1286,6 +1307,55 @@ std::vector<MttMode> MttModesForHello(uint32_t helloW, uint32_t helloH)
     push(Align16Floor(w / 2), Align16Floor(h / 2), false);
     if (out.size() > 4)
         out.resize(4);
+    return out;
+}
+
+std::vector<MttMode> MttModesBothOrientations(const std::vector<MttMode>& landscape)
+{
+    std::vector<MttMode> out;
+    auto push = [&](uint32_t mw, uint32_t mh, uint32_t hz) {
+        if (mw == 0 || mh == 0)
+            return;
+        for (const MttMode& m : out)
+            if (m.width == mw && m.height == mh)
+                return;
+        out.push_back({mw, mh, hz ? hz : kMttRefresh});
+    };
+    for (const MttMode& m : landscape) {
+        const uint32_t hz = m.hz ? m.hz : kMttRefresh;
+        push(m.width, m.height, hz); // landscape first: it stays the preferred mode
+        if (m.width != m.height)
+            push(m.height, m.width, hz);
+    }
+    return out;
+}
+
+std::vector<MttMode> MttEdidModesForHello(uint32_t helloW, uint32_t helloH)
+{
+    // R1: an EDID 1.3 base block only has four DTD slots, so the orientation
+    // coverage has to fit in four: native landscape (preferred - the physical
+    // size and the preferred-timing flag are derived from it), its rotation,
+    // then one scaled pair so a Split View pane still exists both ways.
+    const std::vector<MttMode> base = MttModesForHello(helloW, helloH);
+    if (base.empty())
+        return {};
+
+    std::vector<MttMode> out;
+    auto push = [&](uint32_t mw, uint32_t mh, uint32_t hz) {
+        if (out.size() >= 4 || mw == 0 || mh == 0)
+            return;
+        for (const MttMode& m : out)
+            if (m.width == mw && m.height == mh)
+                return;
+        out.push_back({mw, mh, hz ? hz : kMttRefresh});
+    };
+
+    push(base[0].width, base[0].height, base[0].hz);
+    push(base[0].height, base[0].width, base[0].hz);
+    for (size_t i = 1; i < base.size(); ++i) {
+        push(base[i].width, base[i].height, base[i].hz);
+        push(base[i].height, base[i].width, base[i].hz);
+    }
     return out;
 }
 
@@ -1360,12 +1430,13 @@ std::vector<MttMode> CurrentMttModes()
     const std::wstring path = FindLiveSettingsPath();
     std::vector<MttMode> out;
     if (!path.empty() && ReadFileUtf8(path, xml)) {
+        // R1: kept exactly as written, both orientations. Callers that need an
+        // orientation-agnostic check use ModeOffered (it swaps); callers that
+        // care about the surface use ModeOfferedExact.
         for (const ModeKey& k : ParseResolutions(xml)) {
-            uint32_t w = k.w, h = k.h;
-            if (h > w)
-                std::swap(w, h);
-            if (!ModeOffered(out, w, h))
-                out.push_back({w, h, k.hz ? k.hz : kMttRefresh});
+            const uint32_t hz = k.hz ? k.hz : kMttRefresh;
+            if (!ModeOfferedExact(out, k.w, k.h))
+                out.push_back({k.w, k.h, hz});
         }
     }
     if (out.empty())
@@ -1390,11 +1461,13 @@ std::wstring FindLiveSettingsPath()
 namespace {
 
 // Install `edid` as C:\VirtualDisplayDriver\user_edid.bin, set CustomEdid /
-// PreventSpoof, mirror `modes` (in order, preferred first) into XML
-// <resolutions>, reload MttVDD if anything changed. dryRun: only report
-// whether something would change (r.changed) - never writes, never reloads.
-MttEnsureResult EnsureCustomEdidBytes(const std::vector<uint8_t>& edid, const std::vector<MttMode>& modes,
-                                      bool dryRun)
+// PreventSpoof, mirror `xmlModes` (landscape first, both orientations since
+// R1) into XML <resolutions>, reload MttVDD if anything changed.
+// `edidModes` is what the EDID DTDs describe - its first entry is the
+// preferred mode the reload is verified against. dryRun: only report whether
+// something would change (r.changed) - never writes, never reloads.
+MttEnsureResult EnsureCustomEdidBytes(const std::vector<uint8_t>& edid, const std::vector<MttMode>& edidModes,
+                                      const std::vector<MttMode>& xmlModes, bool dryRun)
 {
     MttEnsureResult r;
     r.path = FindLiveSettingsPath();
@@ -1402,7 +1475,7 @@ MttEnsureResult EnsureCustomEdidBytes(const std::vector<uint8_t>& edid, const st
         r.detail = "live settings missing (expected C:\\VirtualDisplayDriver\\vdd_settings.xml)";
         return r;
     }
-    if (edid.size() < 128 || (edid.size() % 128) != 0 || modes.empty()) {
+    if (edid.size() < 128 || (edid.size() % 128) != 0 || edidModes.empty() || xmlModes.empty()) {
         r.detail = "invalid EDID / mode list";
         return r;
     }
@@ -1469,8 +1542,9 @@ MttEnsureResult EnsureCustomEdidBytes(const std::vector<uint8_t>& edid, const st
         xml = next;
     }
 
-    // 3) XML <resolutions> = exactly `modes`, same order (IddCx mode list source).
-    const std::vector<ModeKey> need = ExpandWanted(modes);
+    // 3) XML <resolutions> = exactly `xmlModes`, same order, both orientations
+    //    (IddCx mode list source). A rotation then never touches these files.
+    const std::vector<ModeKey> need = ExpandWanted(xmlModes, /*bothOrientations=*/true);
     const std::vector<ModeKey> present = ParseResolutions(xml);
     if (present != need) {
         notes.push_back("XML resolutions differ");
@@ -1501,7 +1575,7 @@ MttEnsureResult EnsureCustomEdidBytes(const std::vector<uint8_t>& edid, const st
         return r;
 
     std::string reloadDetail;
-    const bool reloaded = ReloadMttVddDevice(reloadDetail, &modes.front());
+    const bool reloaded = ReloadMttVddDevice(reloadDetail, &edidModes.front());
     r.detail += "; " + reloadDetail;
     r.reloadFailed = !reloaded;
     if (!reloaded)
@@ -1520,15 +1594,18 @@ MttEnsureResult EnsureCustomEdid()
 
 MttEnsureResult EnsureCustomEdidForHello(uint32_t helloW, uint32_t helloH, bool dryRun)
 {
-    const std::vector<MttMode> modes = MttModesForHello(helloW, helloH);
-    const std::vector<uint8_t> edid = BuildMttEdid(modes);
-    if (edid.empty()) {
+    // R1: EDID DTDs cover both orientations within their 4 slots; the XML mode
+    // list (what IddCx actually enumerates) carries every mode both ways.
+    const std::vector<MttMode> edidModes = MttEdidModesForHello(helloW, helloH);
+    const std::vector<MttMode> xmlModes = MttModesBothOrientations(MttModesForHello(helloW, helloH));
+    const std::vector<uint8_t> edid = BuildMttEdid(edidModes);
+    if (edid.empty() || xmlModes.empty()) {
         MttEnsureResult r;
         r.path = FindLiveSettingsPath();
         r.detail = "EDID generation failed";
         return r;
     }
-    return EnsureCustomEdidBytes(edid, modes, dryRun);
+    return EnsureCustomEdidBytes(edid, edidModes, xmlModes, dryRun);
 }
 
 MttEnsureResult EnsureResolutions(const std::vector<MttMode>& wanted)
@@ -1816,7 +1893,8 @@ bool EnsureMttResolutionsForHello(uint32_t helloW, uint32_t helloH, const std::s
     // happens here, the sender re-verifies the offered modes after attach
     // (VerifyMttModesOffered) before trusting or saving any layout.
     g_mttModesVerified = false;
-    const std::vector<MttMode> modes = MttModesForHello(helloW, helloH);
+    const std::vector<MttMode> landscape = MttModesForHello(helloW, helloH);
+    const std::vector<MttMode> modes = MttModesBothOrientations(landscape);
     Logf(logTag, "mtt: EDID modes for hello %ux%u: %s\n", helloW, helloH, FormatModes(modes).c_str());
 
     const MttEnsureResult probe = EnsureCustomEdidForHello(helloW, helloH, /*dryRun=*/true);
@@ -2358,6 +2436,7 @@ bool SaveMttDisplayTopology(const std::string& logTag)
     uint32_t w = static_cast<uint32_t>(live.right - live.left);
     uint32_t h = static_cast<uint32_t>(live.bottom - live.top);
     uint32_t hz = 0;
+    uint32_t orientation = DMDO_DEFAULT;
 
     MttTopology prev{};
     const bool havePrev = LoadTopologyFile(prev) && prev.valid;
@@ -2366,14 +2445,13 @@ bool SaveMttDisplayTopology(const std::string& logTag)
     dm.dmSize = sizeof(dm);
     if (EnumDisplaySettingsW(mon.deviceName.c_str(), ENUM_CURRENT_SETTINGS, &dm)) {
         hz = dm.dmDisplayFrequency;
-        if (dm.dmDisplayOrientation != DMDO_DEFAULT && havePrev && prev.width && prev.height) {
-            // Restore always applies landscape; keep the last landscape mode and
-            // only take the new position from a rotated head.
-            w = prev.width;
-            h = prev.height;
-            hz = prev.hz;
-        }
+        orientation = dm.dmDisplayOrientation;
+        // R2: a rotated head is a legitimate saved state now, so the surface and
+        // its orientation flag are persisted as they are. (Pre-R1 this kept the
+        // last landscape mode and only took the position, because portrait was
+        // always forced back.)
     }
+    (void)havePrev;
 
     // Never persist a mode the driver was not supposed to offer (e.g. the
     // 800x600 head MttVDD shows when it did not reload the per-iPad EDID).
@@ -2393,7 +2471,8 @@ bool SaveMttDisplayTopology(const std::string& logTag)
         }
     }
 
-    if (havePrev && prev.x == x && prev.y == y && prev.width == w && prev.height == h && prev.hz == hz)
+    if (havePrev && prev.x == x && prev.y == y && prev.width == w && prev.height == h && prev.hz == hz &&
+        prev.orientation == orientation)
         return true;
 
     MttTopology t;
@@ -2402,13 +2481,14 @@ bool SaveMttDisplayTopology(const std::string& logTag)
     t.width = w;
     t.height = h;
     t.hz = hz;
+    t.orientation = orientation;
     t.deviceId = NarrowPath(mon.deviceId);
     t.valid = true;
     if (!WriteTopologyFile(t)) {
-        Logf(logTag, "mtt: failed to save position (%d,%d) %ux%u@%u\n", x, y, w, h, hz);
+        Logf(logTag, "mtt: failed to save position (%d,%d) %ux%u@%u orient=%u\n", x, y, w, h, hz, orientation);
         return false;
     }
-    Logf(logTag, "mtt: saved position (%d,%d) %ux%u@%u\n", x, y, w, h, hz);
+    Logf(logTag, "mtt: saved position (%d,%d) %ux%u@%u orient=%u\n", x, y, w, h, hz, orientation);
     return true;
 }
 
@@ -2422,16 +2502,21 @@ bool SaveMttDisplayTopologyIfUserChange(const std::string& logTag)
     return SaveMttDisplayTopology(logTag);
 }
 
-bool QueryMttSavedMode(uint32_t& width, uint32_t& height, uint32_t& hz)
+bool QueryMttSavedMode(uint32_t& width, uint32_t& height, uint32_t& hz, DWORD* orientation)
 {
     MttTopology t{};
     if (!LoadTopologyFile(t) || !t.valid || t.width == 0 || t.height == 0)
         return false;
+    // Orientation-agnostic on purpose: a mode saved before R1 has no
+    // orientation field, and a saved landscape mode is still valid for a
+    // portrait request (it is the same pixels).
     if (!ModeOffered(CurrentMttModes(), t.width, t.height))
         return false; // e.g. saved on another iPad size: caller uses the preferred mode
     width = t.width;
     height = t.height;
     hz = t.hz;
+    if (orientation)
+        *orientation = t.orientation;
     return true;
 }
 
@@ -2462,21 +2547,20 @@ bool RestoreMttDisplayTopology(const std::string& logTag)
             t.width = offered[0].width;
             t.height = offered[0].height;
             t.hz = offered[0].hz;
+            t.orientation = DMDO_DEFAULT;
         }
         const uint32_t applyHz = t.hz ? t.hz : 60u;
-        const bool already =
-            haveDm && dm.dmPelsWidth == t.width && dm.dmPelsHeight == t.height &&
-            (t.hz == 0 || dm.dmDisplayFrequency == static_cast<DWORD>(applyHz)) &&
-            dm.dmDisplayOrientation == DMDO_DEFAULT;
-        if (already) {
-            Logf(logTag, "mtt: restoring saved mode %ux%u@%u (already current)\n", t.width, t.height,
-                 applyHz);
-        } else if (EnsureMonitorMode(mon.deviceName, t.width, t.height, applyHz)) {
-            Logf(logTag, "mtt: restoring saved mode %ux%u@%u\n", t.width, t.height, applyHz);
+        // R2: restore the saved *surface* (orientation included) - a head the
+        // user left in portrait comes back in portrait, by rotation when the
+        // driver supports it.
+        std::string how;
+        if (EnsureMonitorSurface(mon.deviceName, t.width, t.height, applyHz, /*allowModeSwitch=*/true, &how)) {
+            Logf(logTag, "mtt: restoring saved surface %ux%u@%u orient=%u (%s)\n", t.width, t.height, applyHz,
+                 t.orientation, how.c_str());
             haveDm = EnumDisplaySettingsW(mon.deviceName.c_str(), ENUM_CURRENT_SETTINGS, &dm) != 0;
         } else {
-            Logf(logTag, "mtt: restore saved mode %ux%u@%u failed on %ls\n", t.width, t.height, applyHz,
-                 mon.deviceName.c_str());
+            Logf(logTag, "mtt: restore saved surface %ux%u@%u failed on %ls (%s)\n", t.width, t.height, applyHz,
+                 mon.deviceName.c_str(), how.c_str());
             modeOk = false;
         }
     }

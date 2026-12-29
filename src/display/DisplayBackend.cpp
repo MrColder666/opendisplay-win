@@ -88,16 +88,17 @@ public:
         helloH_ = helloH;
     }
 
-    bool Prepare(uint32_t width, uint32_t height, BuildReason /*reason*/) override
+    bool Prepare(uint32_t width, uint32_t height, BuildReason reason) override
     {
         const std::string& ip = tag_;
         const uint32_t kFps = fps_;
 
         // Per-iPad EDID BEFORE the head attaches: modes generated from this
-        // hello size (first build of a connection = hello WxH). Same iPad
-        // again = no-op; a size change self-elevates once (tray notice first)
-        // and reloads MttVDD. UAC decline keeps the installed EDID and still
-        // connects. Never re-run on capture rebuilds.
+        // hello size (first build of a connection = hello WxH), both
+        // orientations (R1) so a later rotation needs no rewrite / reload /
+        // UAC. Same iPad again = no-op; a size change self-elevates once (tray
+        // notice first) and reloads MttVDD. UAC decline keeps the installed
+        // EDID and still connects. Never re-run on capture rebuilds.
         if (!modesEnsured_) {
             const uint32_t edidW = helloW_ ? helloW_ : width;
             const uint32_t edidH = helloH_ ? helloH_ : height;
@@ -123,50 +124,58 @@ public:
             return false;
         }
         Logf(ip, "using MTT virtual monitor %ls (%ls)\n", mon.deviceName.c_str(), mon.deviceString.c_str());
-        // First hello of a connection: restore the saved mode (the user's
-        // Display Settings pick) only if this iPad's EDID offers it;
-        // otherwise the preferred mode. Later rebuilds honor Keep and only
-        // fix orientation / refresh.
+
+        const uint32_t wantHz = kFps ? kFps : 60;
         if (!helloModeForced_) {
+            // First hello of a connection: restore the saved surface (the
+            // user's Display Settings pick, orientation included) only if this
+            // iPad's EDID offers it; otherwise the preferred mode. Later
+            // rebuilds honour Keep and only fix refresh.
             uint32_t savedW = 0, savedH = 0, savedHz = 0;
-            if (QueryMttSavedMode(savedW, savedH, savedHz)) {
-                const uint32_t applyHz = savedHz ? savedHz : kFps;
-                if (!EnsureMonitorMode(mon.deviceName, savedW, savedH, applyHz)) {
-                    Logf(ip, "mtt: restoring saved mode %ux%u@%u failed (keeping current)\n", savedW, savedH,
-                         applyHz);
-                    if (EnsureMonitorLandscapeOrientation(mon.deviceName))
-                        Logf(ip, "MTT orientation ensured landscape (resolution unchanged)\n");
-                    if (!EnsureMonitorRefresh(mon.deviceName, applyHz))
-                        Logf(ip, "MTT refresh %u Hz request failed (keeping current)\n", applyHz);
+            DWORD savedOrient = DMDO_DEFAULT;
+            std::string how;
+            if (QueryMttSavedMode(savedW, savedH, savedHz, &savedOrient)) {
+                const uint32_t applyHz = savedHz ? savedHz : wantHz;
+                if (EnsureMonitorSurface(mon.deviceName, savedW, savedH, applyHz, /*allowModeSwitch=*/true, &how)) {
+                    Logf(ip, "mtt: restoring saved surface %ux%u@%u orient=%u (%s)\n", savedW, savedH, applyHz,
+                         savedOrient, how.c_str());
                 } else {
-                    Logf(ip, "mtt: restoring saved mode %ux%u@%u\n", savedW, savedH, applyHz);
+                    Logf(ip, "mtt: restoring saved surface %ux%u@%u failed (%s) - keeping current\n", savedW,
+                         savedH, applyHz, how.c_str());
+                    (void)EnsureMonitorRefresh(mon.deviceName, applyHz);
                 }
             } else {
                 // No saved mode, or it is not offered by this iPad's EDID:
                 // use the preferred (landscape hello-native) mode.
                 const MttMode preferred = CurrentMttModes().front();
-                if (!EnsureMonitorMode(mon.deviceName, preferred.width, preferred.height, kFps)) {
-                    Logf(ip, "mtt: no usable saved mode - preferred %ux%u failed "
-                             "(keeping current)\n",
-                         preferred.width, preferred.height);
-                    if (!EnsureMonitorRefresh(mon.deviceName, kFps))
-                        Logf(ip, "MTT refresh %u Hz request failed (keeping current)\n", kFps);
-                    else
-                        Logf(ip, "MTT refresh set to %u Hz\n", kFps);
+                if (EnsureMonitorSurface(mon.deviceName, preferred.width, preferred.height, wantHz,
+                                         /*allowModeSwitch=*/true, &how)) {
+                    Logf(ip, "mtt: no usable saved mode - using preferred %ux%u (%s)\n", preferred.width,
+                         preferred.height, how.c_str());
                 } else {
-                    Logf(ip, "mtt: no usable saved mode - using preferred %ux%u\n", preferred.width,
-                         preferred.height);
+                    Logf(ip, "mtt: no usable saved mode - preferred %ux%u failed (%s, keeping current)\n",
+                         preferred.width, preferred.height, how.c_str());
+                    (void)EnsureMonitorRefresh(mon.deviceName, wantHz);
                 }
             }
             helloModeForced_ = true;
-        } else {
-            if (EnsureMonitorLandscapeOrientation(mon.deviceName))
-                Logf(ip, "MTT orientation ensured landscape (resolution unchanged)\n");
+        } else if (reason == BuildReason::Hello) {
+            // R2: a new hello asks for a specific surface. Rotating in place is
+            // a few tens of milliseconds; a mode switch is the fallback.
+            std::string how;
+            if (EnsureMonitorSurface(mon.deviceName, width, height, wantHz, /*allowModeSwitch=*/true, &how))
+                Logf(ip, "mtt: surface %ux%u (%s)\n", width, height, how.c_str());
             else
-                Logf(ip, "MTT landscape orientation request failed (keeping current)\n");
-            if (!EnsureMonitorRefresh(mon.deviceName, kFps))
-                Logf(ip, "MTT refresh %u Hz request failed (keeping current)\n", kFps);
+                Logf(ip, "mtt: surface %ux%u not available (%s) - keeping what the head presents\n", width, height,
+                     how.c_str());
+        } else {
+            // Capture-driven rebuild (ACCESS_LOST, a Windows-side rotation):
+            // never reshape the head behind the user's back. Only keep the
+            // refresh rate honest.
+            if (!EnsureMonitorRefresh(mon.deviceName, wantHz))
+                Logf(ip, "MTT refresh %u Hz request failed (keeping current)\n", wantHz);
         }
+
         RECT rect = mon.rect;
         (void)GetMonitorRectByDeviceName(mon.deviceName, rect); // keep the Find rect if this fails
         {
@@ -198,13 +207,29 @@ public:
         return rect_;
     }
 
-    bool KeepsHelloLandscape() const override { return true; }
+    // R4: a portrait hello (or a head the user rotated in Display Settings) is
+    // honoured instead of being forced back to landscape. Only a driver that
+    // really has no such surface falls back, and it says so in the log.
+    bool KeepsHelloLandscape() const override { return false; }
 
     bool ForceMode(uint32_t width, uint32_t height, uint32_t hz) override
     {
         const std::wstring name = DeviceName();
         return !name.empty() && EnsureMonitorMode(name, width, height, hz);
     }
+
+    bool EnsureSurface(uint32_t surfaceW, uint32_t surfaceH, uint32_t fps, std::string* how) override
+    {
+        const std::wstring name = DeviceName();
+        if (name.empty()) {
+            if (how)
+                *how = "no head";
+            return false;
+        }
+        return EnsureMonitorSurface(name, surfaceW, surfaceH, fps, /*allowModeSwitch=*/true, how);
+    }
+
+    bool RotatesInPlace() const override { return true; }
 
     bool RebuildsOnForeignSize() const override { return false; }
 
@@ -314,6 +339,30 @@ public:
     bool KeepsHelloLandscape() const override { return false; }
     bool ForceMode(uint32_t, uint32_t, uint32_t) override { return false; }
     bool RebuildsOnForeignSize() const override { return true; }
+
+    bool EnsureSurface(uint32_t surfaceW, uint32_t surfaceH, uint32_t fps, std::string* how) override
+    {
+        // parsec-vdd has one custom resolution per monitor and no rotation
+        // support: presenting a surface is a mode change (self-elevating once
+        // per new size).
+        if (!vdisp_.IsOpen() && !vdisp_.Open()) {
+            if (how)
+                *how = "parsec-vdd not open";
+            return false;
+        }
+        if (!vdisp_.EnsureResolution(surfaceW, surfaceH, fps ? fps : fps_)) {
+            if (how)
+                *how = "parsec-vdd refused the resolution (run as Administrator?)";
+            return false;
+        }
+        publishName();
+        (void)vdisp_.QueryMonitorRect();
+        if (how)
+            *how = "parsec mode switch";
+        return true;
+    }
+
+    bool RotatesInPlace() const override { return false; }
 
 private:
     // VirtualDisplay::DeviceName() is a plain reference meant for the pipeline

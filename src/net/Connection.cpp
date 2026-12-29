@@ -183,13 +183,34 @@ bool Connection::SendFrame(const uint8_t* data, uint32_t size)
         static_cast<uint8_t>(size & 0xFF),
     };
 
-    if (!WriteExact(lenBytes, sizeof(lenBytes)))
+    // C1: header + payload leave in ONE WSASend. With TCP_NODELAY set, two
+    // send() calls still push the 4-byte prefix out as its own segment and the
+    // receiver's framer waits for the rest of the AU - tens of milliseconds of
+    // tail latency on every frame, worst on small control messages. WSASend
+    // with two buffers is a single syscall, no copy of the (large) video AU.
+    WSABUF bufs[2];
+    bufs[0].buf = reinterpret_cast<CHAR*>(lenBytes);
+    bufs[0].len = static_cast<ULONG>(sizeof(lenBytes));
+    bufs[1].buf = reinterpret_cast<CHAR*>(const_cast<uint8_t*>(data));
+    bufs[1].len = static_cast<ULONG>(size);
+
+    DWORD sent = 0;
+    if (WSASend(socket_, bufs, size > 0 ? 2 : 1, &sent, 0, nullptr, nullptr) == SOCKET_ERROR)
         return false;
 
-    if (size > 0 && !WriteExact(data, size))
-        return false;
+    const size_t want = sizeof(lenBytes) + static_cast<size_t>(size);
+    size_t total = sent;
+    if (total >= want)
+        return true;
 
-    return true;
+    // Partial write (only possible once the peer's window filled up): finish
+    // the remainder with plain blocking sends, still whole-frame on the wire.
+    if (total < sizeof(lenBytes)) {
+        if (!WriteExact(lenBytes + total, sizeof(lenBytes) - total))
+            return false;
+        total = sizeof(lenBytes);
+    }
+    return WriteExact(data + (total - sizeof(lenBytes)), want - total);
 }
 
 void Connection::Close()

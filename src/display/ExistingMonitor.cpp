@@ -209,31 +209,11 @@ bool EnsureMonitorRefresh(const std::wstring& deviceName, uint32_t fps)
 
 bool EnsureMonitorMode(const std::wstring& deviceName, uint32_t width, uint32_t height, uint32_t fps)
 {
-    if (width == 0 || height == 0)
-        return false;
-    DEVMODEW dm{};
-    dm.dmSize = sizeof(dm);
-    if (!EnumDisplaySettingsW(deviceName.c_str(), ENUM_CURRENT_SETTINGS, &dm))
-        return false;
-
-    const bool orientOk = dm.dmDisplayOrientation == DMDO_DEFAULT;
-    const bool sizeOk = dm.dmPelsWidth == width && dm.dmPelsHeight == height;
-    const bool fpsOk = fps == 0 || dm.dmDisplayFrequency == static_cast<DWORD>(fps);
-    if (orientOk && sizeOk && fpsOk)
-        return true;
-
-    dm.dmPelsWidth = width;
-    dm.dmPelsHeight = height;
-    dm.dmDisplayOrientation = DMDO_DEFAULT;
-    dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYORIENTATION;
-    if (fps != 0) {
-        dm.dmDisplayFrequency = static_cast<DWORD>(fps);
-        dm.dmFields |= DM_DISPLAYFREQUENCY;
-    }
-    NoteSelfDisplayChange();
-    const LONG r = ChangeDisplaySettingsExW(deviceName.c_str(), &dm, nullptr, CDS_UPDATEREGISTRY, nullptr);
-    NoteSelfDisplayChange();
-    return r == DISP_CHANGE_SUCCESSFUL;
+    // R2: orientation is a flag on top of the mode, not a separate mode. A
+    // portrait surface is applied with DMDO_90 instead of being forced back
+    // to landscape (that was what made portrait impossible).
+    return EnsureMonitorModeOriented(deviceName, width, height, fps,
+                                     height > width ? DMDO_90 : DMDO_DEFAULT);
 }
 
 bool EnsureMonitorLandscapeOrientation(const std::wstring& deviceName)
@@ -250,6 +230,140 @@ bool EnsureMonitorLandscapeOrientation(const std::wstring& deviceName)
     const LONG r = ChangeDisplaySettingsExW(deviceName.c_str(), &dm, nullptr, CDS_UPDATEREGISTRY, nullptr);
     NoteSelfDisplayChange();
     return r == DISP_CHANGE_SUCCESSFUL;
+}
+
+bool QueryMonitorSurface(const std::wstring& deviceName, uint32_t& surfaceW, uint32_t& surfaceH,
+                         DWORD& orientation)
+{
+    DEVMODEW dm{};
+    dm.dmSize = sizeof(dm);
+    if (!EnumDisplaySettingsW(deviceName.c_str(), ENUM_CURRENT_SETTINGS, &dm))
+        return false;
+    surfaceW = dm.dmPelsWidth;
+    surfaceH = dm.dmPelsHeight;
+    orientation = dm.dmDisplayOrientation;
+    return true;
+}
+
+bool MonitorOffersSurface(const std::wstring& deviceName, uint32_t w, uint32_t h)
+{
+    if (deviceName.empty() || w == 0 || h == 0)
+        return false;
+    DEVMODEW dm{};
+    dm.dmSize = sizeof(dm);
+    for (DWORD i = 0; EnumDisplaySettingsW(deviceName.c_str(), i, &dm); ++i) {
+        if ((dm.dmPelsWidth == w && dm.dmPelsHeight == h) ||
+            (dm.dmPelsWidth == h && dm.dmPelsHeight == w))
+            return true;
+        dm = {};
+        dm.dmSize = sizeof(dm);
+    }
+    return false;
+}
+
+bool EnsureMonitorModeOriented(const std::wstring& deviceName, uint32_t width, uint32_t height, uint32_t fps,
+                               DWORD orientation)
+{
+    if (deviceName.empty() || width == 0 || height == 0)
+        return false;
+    DEVMODEW dm{};
+    dm.dmSize = sizeof(dm);
+    if (!EnumDisplaySettingsW(deviceName.c_str(), ENUM_CURRENT_SETTINGS, &dm))
+        return false;
+
+    const bool sizeOk = dm.dmPelsWidth == width && dm.dmPelsHeight == height;
+    const bool orientOk = dm.dmDisplayOrientation == orientation;
+    const bool fpsOk = fps == 0 || dm.dmDisplayFrequency == static_cast<DWORD>(fps);
+    if (sizeOk && orientOk && fpsOk)
+        return true; // already the target state: no display change at all
+
+    dm.dmPelsWidth = width;
+    dm.dmPelsHeight = height;
+    dm.dmDisplayOrientation = orientation;
+    // Position is deliberately not in dmFields: a rotation must never move the
+    // monitor on the virtual desktop.
+    dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYORIENTATION;
+    if (fps != 0) {
+        dm.dmDisplayFrequency = static_cast<DWORD>(fps);
+        dm.dmFields |= DM_DISPLAYFREQUENCY;
+    }
+
+    NoteSelfDisplayChange();
+    const LONG r = ChangeDisplaySettingsExW(deviceName.c_str(), &dm, nullptr, CDS_UPDATEREGISTRY, nullptr);
+    NoteSelfDisplayChange();
+    return r == DISP_CHANGE_SUCCESSFUL;
+}
+
+bool EnsureMonitorSurface(const std::wstring& deviceName, uint32_t surfaceW, uint32_t surfaceH, uint32_t fps,
+                          bool allowModeSwitch, std::string* how)
+{
+    auto say = [&](const char* text) {
+        if (how)
+            *how = text;
+    };
+    if (deviceName.empty() || surfaceW == 0 || surfaceH == 0) {
+        say("invalid request");
+        return false;
+    }
+
+    uint32_t curW = 0, curH = 0;
+    DWORD curOrient = DMDO_DEFAULT;
+    const bool haveCurrent = QueryMonitorSurface(deviceName, curW, curH, curOrient);
+
+    // 1) Already presenting exactly this surface: only the refresh may be off.
+    if (haveCurrent && curW == surfaceW && curH == surfaceH) {
+        if (fps != 0)
+            (void)EnsureMonitorRefresh(deviceName, fps);
+        say("already current");
+        return true;
+    }
+
+    const DWORD wantOrient = surfaceH > surfaceW ? DMDO_90 : DMDO_DEFAULT;
+
+    // 2) R2 fast path: same pixels, other orientation. Rotation only - no mode
+    //    lookup, no driver reload, no UAC.
+    if (haveCurrent && ((curW == surfaceH && curH == surfaceW) || (curW == surfaceW && curH == surfaceH))) {
+        if (EnsureMonitorModeOriented(deviceName, surfaceW, surfaceH, fps, wantOrient)) {
+            uint32_t vW = 0, vH = 0;
+            DWORD vOrient = DMDO_DEFAULT;
+            if (QueryMonitorSurface(deviceName, vW, vH, vOrient) && vW == surfaceW && vH == surfaceH) {
+                say("rotated in place");
+                return true;
+            }
+        }
+    }
+
+    if (!allowModeSwitch) {
+        say("head refuses the rotation and mode switching is not allowed here");
+        return false;
+    }
+
+    // 3) R1 fallback: a mode that presents this surface (registered in both
+    //    orientations), for drivers that do not implement the rotation flag.
+    if (MonitorOffersSurface(deviceName, surfaceW, surfaceH)) {
+        if (EnsureMonitorModeOriented(deviceName, surfaceW, surfaceH, fps, wantOrient) ||
+            EnsureMonitorModeOriented(deviceName, surfaceW, surfaceH, fps, DMDO_DEFAULT)) {
+            uint32_t vW = 0, vH = 0;
+            DWORD vOrient = DMDO_DEFAULT;
+            if (QueryMonitorSurface(deviceName, vW, vH, vOrient) && vW == surfaceW && vH == surfaceH) {
+                say("mode switch");
+                return true;
+            }
+        }
+    }
+
+    // 4) Last resort: a plain mode apply (pre-R1 behaviour).
+    if (EnsureMonitorModeOriented(deviceName, surfaceW, surfaceH, fps, DMDO_DEFAULT)) {
+        uint32_t vW = 0, vH = 0;
+        DWORD vOrient = DMDO_DEFAULT;
+        if (QueryMonitorSurface(deviceName, vW, vH, vOrient) && vW == surfaceW && vH == surfaceH) {
+            say("mode apply");
+            return true;
+        }
+    }
+
+    say("driver has no mode for this surface");
+    return false;
 }
 
 

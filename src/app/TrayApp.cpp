@@ -4,7 +4,10 @@
 #include "app/Log.h"
 #include "app/PauseSignals.h"
 #include "app/SenderApp.h"
+#include "app/WindowLayout.h"
 #include "app/resources.h"
+#include "display/DualScreen.h"
+#include "display/DisplayBackend.h"
 #include "display/MttVddSettings.h"
 #include "net/Mdns.h"
 
@@ -47,6 +50,17 @@ enum : UINT {
     IDM_CONNECT = 40001,
     IDM_DISCONNECT,
     IDM_SETTINGS,
+    IDM_SETUP,   // S1: the four-step first-run wizard
+    IDM_REPAIR,  // S3: one-click display-driver repair
+    IDM_IPAD_RIGHT,   // dual-screen: iPad head as an extension on the right
+    IDM_IPAD_LEFT,    // ... on the left
+    IDM_IPAD_OFF,     // leave the topology alone
+    IDM_HIDE_TASKBAR_IPAD, // taskbar strip on the iPad head on/off
+    IDM_SEND_TO_IPAD, // move the foreground window to the iPad head
+    IDM_SEND_TO_MAIN, // ... and back to the main screen
+    IDM_TILE_IPAD,    // arrange the windows that are on the iPad head
+    IDM_RECALL_IPAD,  // bring every window back to the main screen
+    IDM_RESTORE_WINDOWS,
     IDM_EXIT,
 
     // One command per configured iPad, IDM_DEVICE_FIRST + index. Toggles that
@@ -89,6 +103,10 @@ struct TrayContext {
     HANDLE discoveryStop = CreateEventW(nullptr, TRUE, FALSE, nullptr);  // manual: quit
     HANDLE discoveryWake = CreateEventW(nullptr, FALSE, FALSE, nullptr); // browse now
     HWND hwnd = nullptr;
+    // Dual-screen bookkeeping: what the last pass saw, so a head that has just
+    // come back gets its windows put back and a head that has just gone away
+    // has its windows remembered.
+    bool wasIpadPresent = false;
 };
 
 // One Nearby row = one Wi-Fi (mDNS) iPad candidate.
@@ -280,6 +298,29 @@ HICON PickIcon(TrayContext* ctx)
     if (AnyStreaming(ctx))
         return ctx->iconGreen;
     return ctx->iconRed;
+}
+
+// %APPDATA%\opendisplay-win, where the layout and window snapshots live.
+std::wstring AppDataDirW()
+{
+    wchar_t* appdata = nullptr;
+    size_t len = 0;
+    if (_wdupenv_s(&appdata, &len, L"APPDATA") != 0 || appdata == nullptr)
+        return L".";
+    std::wstring dir = std::wstring(appdata) + L"\\opendisplay-win";
+    free(appdata);
+    CreateDirectoryW(dir.c_str(), nullptr);
+    return dir;
+}
+
+std::wstring TopologySnapshotPath()
+{
+    return AppDataDirW() + L"\\topology.snapshot";
+}
+
+std::wstring WindowSnapshotPath()
+{
+    return AppDataDirW() + L"\\windows.snapshot";
 }
 
 std::wstring Widen(const std::string& s)
@@ -512,8 +553,71 @@ std::wstring DeviceStatusText(const TrayContext* ctx, size_t index)
     }
 }
 
+// Keeps the "main screen + portrait iPad" arrangement honest across display
+// changes. A reconnect, a user switching which screen is primary, or Windows
+// pulling the head back into a clone all leave the head somewhere else, and
+// Windows never puts the windows back by itself.
+//
+// `reason` only goes into the log. Safe to call often: it changes the desktop
+// only when the head is not where the configured layout says it should be.
+void ReconcileDualScreen(TrayContext* ctx, const char* reason)
+{
+    const od::DualScreenState st = od::QueryDualScreenState();
+    const bool streaming = AnyStreaming(ctx);
+    const bool wantLayout = ctx->cfg.ipadSide == "left" || ctx->cfg.ipadSide == "right";
+    od::IpadSide want = od::IpadSide::Off;
+    od::ParseSide(ctx->cfg.ipadSide, want);
+
+    // Refresh the window snapshot while the head is still there: an unexpected
+    // head loss pushes its windows onto the main screen and nothing would
+    // remember where they were.
+    if (ctx->cfg.restoreWindows && st.ipadPresent)
+        od::SaveSnapshot(WindowSnapshotPath(), od::TakeSnapshot(st.ipadRect));
+
+    const bool headCameBack = st.ipadPresent && !ctx->wasIpadPresent;
+    ctx->wasIpadPresent = st.ipadPresent;
+
+    // Nothing to arrange while nothing streams, or while the head is away -
+    // the sender re-attaches it and the next display change runs again.
+    if (!streaming || !st.ipadPresent)
+        return;
+
+    if (wantLayout) {
+        std::string why;
+        if (!od::IsHeadArranged(st, want, &why)) {
+            Logf("mtt", "re-applying the iPad layout (%s): %s\n", reason, why.c_str());
+            std::string detail;
+            // keepCurrentMode: the head is streaming, so its size and rotation
+            // belong to the sender and must survive the re-arrangement.
+            if (!od::ApplyDualScreenLayout(want, &detail, /*keepCurrentMode=*/true)) {
+                Logf("mtt", "iPad layout not applied: %s\n", detail.c_str());
+                return;
+            }
+        }
+    }
+
+    const od::DualScreenState now = od::QueryDualScreenState();
+    if (!now.ipadPresent)
+        return;
+    if (ctx->cfg.hideTaskbarOnIpad)
+        od::SetTaskbarAutoHide(MonitorFromRect(&now.ipadRect, MONITOR_DEFAULTTONEAREST), true);
+    // Only when the head has just come back: putting windows back on every
+    // display change would fight a user who moved them on purpose.
+    if (ctx->cfg.restoreWindows && headCameBack) {
+        od::WindowSnapshot snap;
+        if (od::LoadSnapshot(WindowSnapshotPath(), snap))
+            od::RestoreSnapshot(snap, now.ipadRect, now.primaryRect);
+    }
+}
+
+void SyncDualScreen(TrayContext* ctx)
+{
+    ReconcileDualScreen(ctx, "connection");
+}
+
 void UpdateStatus(TrayContext* ctx)
 {
+    SyncDualScreen(ctx);
     std::wstring tip = L"OpenDisplay";
     if (ctx->cfg.devices.empty()) {
         tip += L" - no iPad configured";
@@ -1156,6 +1260,152 @@ INT_PTR CALLBACK SettingsDlgProc(HWND dlg, UINT msg, WPARAM wParam, LPARAM lPara
     return FALSE;
 }
 
+// S3: run one of our own one-off commands elevated (UAC) and wait for it.
+bool RunElevatedSelfCommand(const std::wstring& args, DWORD* exitCode = nullptr)
+{
+    wchar_t exe[MAX_PATH] = {};
+    if (GetModuleFileNameW(nullptr, exe, MAX_PATH) == 0)
+        return false;
+    SHELLEXECUTEINFOW sei{};
+    sei.cbSize = sizeof(sei);
+    sei.lpVerb = L"runas";
+    sei.lpFile = exe;
+    sei.lpParameters = args.c_str();
+    sei.nShow = SW_HIDE;
+    sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+    if (!ShellExecuteExW(&sei) || sei.hProcess == nullptr)
+        return false;
+    WaitForSingleObject(sei.hProcess, 180000);
+    DWORD code = 0;
+    GetExitCodeProcess(sei.hProcess, &code);
+    CloseHandle(sei.hProcess);
+    if (exitCode)
+        *exitCode = code;
+    return true;
+}
+
+// S3: one click puts the display driver back into a working state: drop
+// leftover virtual monitors, re-attach the MTT head and regenerate the EDID
+// for the largest panel we have ever seen (both orientations, R1).
+void RunRepair(TrayContext* ctx)
+{
+    const int answer =
+        MessageBoxW(ctx->hwnd,
+                    L"Repair the virtual display?\n\n"
+                    L"This removes leftover virtual monitors, re-attaches the MTT head and regenerates the "
+                    L"EDID for the last iPad seen.\n\nWindows will ask for administrator rights.",
+                    L"OpenDisplay - repair", MB_YESNO | MB_ICONQUESTION);
+    if (answer != IDYES)
+        return;
+
+    DWORD code = 0;
+    (void)RunElevatedSelfCommand(L"--cleanup-monitors", &code);
+    bool ok = RunElevatedSelfCommand(L"--ensure-mtt-vdd", &code) && code == 0;
+
+    uint32_t pl = 0, ps = 0;
+    const Config onDisk = Config::Load();
+    for (const std::string& id : onDisk.panelIds) {
+        if (onDisk.PanelForId(id, pl, ps) && pl > 0 && ps > 0)
+            break;
+        pl = ps = 0;
+    }
+    const std::wstring edidArgs =
+        pl > 0 && ps > 0 ? L"--ensure-mtt-edid " + std::to_wstring(pl) + L"x" + std::to_wstring(ps)
+                         : std::wstring(L"--ensure-mtt-edid");
+    // 2 = the files were written but the adapter did not restart; that is still
+    // a usable state (the next connect re-verifies the offered modes).
+    ok = RunElevatedSelfCommand(edidArgs, &code) && (code == 0 || code == 2) && ok;
+
+    MessageBoxW(ctx->hwnd,
+                ok ? L"Repair finished. Reconnect the iPad (tray menu -> Connect)."
+                   : L"Repair did not complete. Details are in %APPDATA%\\opendisplay-win\\log.txt.",
+                L"OpenDisplay - repair", MB_OK | (ok ? MB_ICONINFORMATION : MB_ICONWARNING));
+    ApplyAndRestart(ctx);
+}
+
+// S1: the four-step first-run path - driver, discovery, add, connect. Every
+// step that can fail offers the fix instead of leaving the user in the log.
+void RunSetupWizard(TrayContext* ctx)
+{
+    // Step 1 - is a virtual display driver usable?
+    DisplayBackendSelection sel = SelectDisplayBackend(ctx->cfg.displayBackend);
+    if (!sel.driverInstalled) {
+        const std::wstring problem =
+            L"Step 1 of 4 - display driver\n\nThe virtual display is not ready:\n\n" + Widen(sel.problem) +
+            L"\n\nRun the repair now? (Windows will ask for administrator rights.)";
+        if (MessageBoxW(ctx->hwnd, problem.c_str(), L"OpenDisplay setup", MB_YESNO | MB_ICONWARNING) != IDYES)
+            return;
+        DWORD code = 0;
+        (void)RunElevatedSelfCommand(L"--ensure-mtt-vdd", &code);
+        (void)RunElevatedSelfCommand(L"--ensure-mtt-edid", &code);
+        sel = SelectDisplayBackend(ctx->cfg.displayBackend);
+        if (!sel.driverInstalled) {
+            MessageBoxW(ctx->hwnd,
+                        (L"Step 1 of 4 - display driver\n\nStill not ready:\n\n" + Widen(sel.problem) +
+                         L"\n\nInstall the MTT Virtual Display Driver (or Parsec VDD) and run setup again.")
+                            .c_str(),
+                        L"OpenDisplay setup", MB_OK | MB_ICONERROR);
+            return;
+        }
+    }
+
+    // Step 2 - find the iPad on the network.
+    std::vector<MdnsReceiver> found;
+    for (int attempt = 0; attempt < 2 && found.empty(); ++attempt) {
+        found = BrowseReceivers(1500);
+        if (!found.empty())
+            break;
+        const int again = MessageBoxW(ctx->hwnd,
+                                      L"Step 2 of 4 - find your iPad\n\nNo iPad answered yet.\n\n"
+                                      L"Open the OpenDisplay app on the iPad and keep it on the same Wi-Fi, "
+                                      L"then retry.",
+                                      L"OpenDisplay setup", MB_RETRYCANCEL | MB_ICONQUESTION);
+        if (again != IDRETRY)
+            return;
+    }
+    if (found.empty())
+        return;
+
+    // Step 3 - add it (the first one; Settings adds the rest).
+    const MdnsReceiver& pick = found.front();
+    Config cfg = Config::Load();
+    bool already = false;
+    for (size_t i = 0; i < cfg.devices.size(); ++i)
+        if (SplitDevice(cfg.devices[i]).address == pick.address)
+            already = true;
+    if (!already) {
+        std::string entry = pick.address;
+        const std::string label = ReceiverLabel(pick);
+        if (!label.empty() && label != pick.address)
+            entry += " " + label;
+        cfg.devices.push_back(entry);
+        cfg.deviceIds.resize(cfg.devices.size());
+        cfg.deviceIdFromHello.resize(cfg.devices.size());
+        cfg.deviceIds.back() = pick.id;
+        cfg.deviceIdFromHello.back() = ""; // an mDNS id is never replaced by a hello
+        cfg.Save();
+    }
+    ctx->cfg = cfg;
+    RebuildSenders(ctx);
+
+    std::wstring more;
+    if (found.size() > 1)
+        more = L"\n\n" + std::to_wstring(found.size() - 1) +
+               L" more iPad(s) were found - add them in Settings.";
+
+    // Step 4 - connect.
+    for (size_t i = 0; i < ctx->apps.size(); ++i)
+        ctx->apps[i]->Start(ResolveDeviceAddress(ctx, i), ctx->cfg.port, EntryId(ctx, i),
+                            ctx->cfg.IdFollowsHello(i));
+    UpdateStatus(ctx);
+    MessageBoxW(ctx->hwnd,
+                (L"Step 4 of 4 - connect\n\nConnecting to " + Widen(pick.address) + L".\n\n"
+                 L"The tray icon turns green when the picture is up. Turn the iPad to check that rotation "
+                 L"follows." + more)
+                    .c_str(),
+                L"OpenDisplay setup", MB_OK | MB_ICONINFORMATION);
+}
+
 void ShowContextMenu(HWND hwnd, TrayContext* ctx)
 {
     SetEvent(ctx->discoveryWake); // refresh names in the background for next time
@@ -1178,7 +1428,41 @@ void ShowContextMenu(HWND hwnd, TrayContext* ctx)
                     several ? L"Connect all" : L"Connect");
     }
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+
+    // Dual screen: the iPad head as a real extension next to the main screen.
+    {
+        const od::DualScreenState st = od::QueryDualScreenState();
+        const bool hasHead = st.ipadPresent;
+        HMENU dual = CreatePopupMenu();
+        AppendMenuW(dual, MF_STRING | (st.side == od::IpadSide::Right ? MF_CHECKED : 0), IDM_IPAD_RIGHT,
+                    L"iPad on the right");
+        AppendMenuW(dual, MF_STRING | (st.side == od::IpadSide::Left ? MF_CHECKED : 0), IDM_IPAD_LEFT,
+                    L"iPad on the left");
+        AppendMenuW(dual, MF_STRING, IDM_IPAD_OFF, L"Leave the desktop as it is");
+        if (st.ipadClonedWithPhysical)
+            AppendMenuW(dual, MF_STRING | MF_GRAYED, 0,
+                        L"(the iPad screen is currently cloned with your real screen)");
+        AppendMenuW(dual, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(dual, MF_STRING | (hasHead ? 0 : MF_GRAYED) | (ctx->cfg.hideTaskbarOnIpad ? MF_CHECKED : 0),
+                    IDM_HIDE_TASKBAR_IPAD, L"Hide the taskbar on the iPad screen");
+        AppendMenuW(dual, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(dual, MF_STRING | (hasHead ? 0 : MF_GRAYED), IDM_SEND_TO_IPAD,
+                    L"Send the active window to the iPad");
+        AppendMenuW(dual, MF_STRING | (hasHead ? 0 : MF_GRAYED), IDM_SEND_TO_MAIN,
+                    L"Send the active window to the main screen");
+        AppendMenuW(dual, MF_STRING | (hasHead ? 0 : MF_GRAYED), IDM_TILE_IPAD,
+                    L"Arrange the windows on the iPad (portrait)");
+        AppendMenuW(dual, MF_STRING | (hasHead ? 0 : MF_GRAYED), IDM_RECALL_IPAD,
+                    L"Bring every window back to the main screen");
+        AppendMenuW(dual, MF_STRING | (hasHead ? 0 : MF_GRAYED), IDM_RESTORE_WINDOWS,
+                    L"Put windows back where they were");
+        AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(dual), L"iPad screen");
+    }
+
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, IDM_SETTINGS, L"Settings");
+    AppendMenuW(menu, MF_STRING, IDM_SETUP, L"Setup wizard...");
+    AppendMenuW(menu, MF_STRING, IDM_REPAIR, L"Repair display driver...");
     AppendMenuW(menu, MF_STRING, IDM_EXIT, L"Quit");
 
     POINT pt;
@@ -1305,6 +1589,85 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 case IDM_SETTINGS:
                     OpenSettingsAndApply(hwnd, ctx);
                     return 0;
+                case IDM_SETUP:
+                    RunSetupWizard(ctx);
+                    return 0;
+                case IDM_REPAIR:
+                    RunRepair(ctx);
+                    return 0;
+                case IDM_IPAD_RIGHT:
+                case IDM_IPAD_LEFT:
+                case IDM_IPAD_OFF: {
+                    const od::IpadSide side = LOWORD(wParam) == IDM_IPAD_RIGHT   ? od::IpadSide::Right
+                                              : LOWORD(wParam) == IDM_IPAD_LEFT ? od::IpadSide::Left
+                                                                                 : od::IpadSide::Off;
+                    if (side == od::IpadSide::Off) {
+                        ctx->cfg.ipadSide = "off";
+                        ctx->cfg.Save();
+                        MessageBoxW(hwnd, L"The desktop layout is left exactly as it is now.\n\n"
+                                         L"Windows that were on the iPad stay where Windows put them.",
+                                    L"iPad screen", MB_OK | MB_ICONINFORMATION);
+                        return 0;
+                    }
+                    // Keep a copy of today's topology so the user can always
+                    // get back to it from the same menu.
+                    od::SaveTopologySnapshot(TopologySnapshotPath());
+                    std::string detail;
+                    // A head that is streaming keeps the size and rotation the
+                    // sender gave it; an idle one goes back to its preferred mode.
+                    if (od::ApplyDualScreenLayout(side, &detail, AnyStreaming(ctx))) {
+                        ctx->cfg.ipadSide = side == od::IpadSide::Left ? "left" : "right";
+                        ctx->cfg.Save();
+                        ReconcileDualScreen(ctx, "menu"); // taskbar strip, window snapshot
+                    } else {
+                        MessageBoxW(hwnd, Widen("Could not change the layout: " + detail).c_str(), L"iPad screen",
+                                    MB_OK | MB_ICONWARNING);
+                    }
+                    return 0;
+                }
+                case IDM_HIDE_TASKBAR_IPAD: {
+                    ctx->cfg.hideTaskbarOnIpad = !ctx->cfg.hideTaskbarOnIpad;
+                    ctx->cfg.Save();
+                    const od::DualScreenState st = od::QueryDualScreenState();
+                    if (st.ipadPresent)
+                        od::SetTaskbarAutoHide(MonitorFromRect(&st.ipadRect, MONITOR_DEFAULTTONEAREST),
+                                               ctx->cfg.hideTaskbarOnIpad);
+                    return 0;
+                }
+                case IDM_SEND_TO_IPAD:
+                case IDM_SEND_TO_MAIN:
+                case IDM_TILE_IPAD:
+                case IDM_RECALL_IPAD:
+                case IDM_RESTORE_WINDOWS: {
+                    const od::DualScreenState st = od::QueryDualScreenState();
+                    if (!st.ipadPresent) {
+                        MessageBoxW(hwnd, L"The iPad screen is not on the desktop right now.", L"iPad screen",
+                                    MB_OK | MB_ICONINFORMATION);
+                        return 0;
+                    }
+                    if (LOWORD(wParam) == IDM_RESTORE_WINDOWS) {
+                        od::WindowSnapshot snap;
+                        if (!od::LoadSnapshot(WindowSnapshotPath(), snap)) {
+                            MessageBoxW(hwnd, L"No saved window layout yet - it is saved while the iPad "
+                                             L"screen is on the desktop.",
+                                        L"iPad screen", MB_OK | MB_ICONINFORMATION);
+                            return 0;
+                        }
+                        od::RestoreSnapshot(snap, st.ipadRect, st.primaryRect);
+                    } else if (LOWORD(wParam) == IDM_TILE_IPAD) {
+                        if (od::TileWindowsOnIpad(st.ipadRect) == 0)
+                            MessageBoxW(hwnd, L"No window is on the iPad screen.", L"iPad screen",
+                                        MB_OK | MB_ICONINFORMATION);
+                    } else if (LOWORD(wParam) == IDM_RECALL_IPAD) {
+                        if (od::RecallWindowsFromIpad(st.ipadRect, st.primaryRect) == 0)
+                            MessageBoxW(hwnd, L"No window is on the iPad screen.", L"iPad screen",
+                                        MB_OK | MB_ICONINFORMATION);
+                    } else {
+                        od::SendWindowToIpad(nullptr, st.ipadRect, st.primaryRect,
+                                             LOWORD(wParam) == IDM_SEND_TO_IPAD);
+                    }
+                    return 0;
+                }
                 case IDM_EXIT:
                     DestroyWindow(hwnd);
                     return 0;
@@ -1326,10 +1689,15 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 // instead of reverting. No-op if MTT is inactive/absent or the
                 // change was one of our own applies. Inside the settle window
                 // after one of our applies, try once more when it has passed.
-                if (const uint32_t deferMs = MttTopologySaveDeferMs())
+                if (const uint32_t deferMs = MttTopologySaveDeferMs()) {
                     SetTimer(hwnd, kDisplayChangeTimerId, deferMs, nullptr);
-                else
+                } else {
                     (void)SaveMttDisplayTopologyIfUserChange("display");
+                    // A display change also means the iPad head came back, went
+                    // away, or that the user switched which screen is primary.
+                    if (ctx)
+                        ReconcileDualScreen(ctx, "display change");
+                }
             }
             return 0;
 
@@ -1489,6 +1857,11 @@ int RunTray(HINSTANCE hInstance)
     });
 
     AdoptStaleMttHeadAtStartup("mtt", kStaleMttHeadGraceMs);
+
+    // S1: nothing configured yet - walk the user through driver, discovery, add
+    // and connect instead of leaving an empty tray menu behind.
+    if (ctx.cfg.devices.empty())
+        RunSetupWizard(&ctx);
 
     if (ctx.cfg.autoReconnect)
         for (size_t i = 0; i < ctx.apps.size(); ++i)

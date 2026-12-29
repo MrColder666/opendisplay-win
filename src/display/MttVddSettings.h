@@ -46,6 +46,17 @@ std::wstring FindLiveSettingsPath();
 // Mirrored by tools/gen_user_edid.py modes_for_size (byte-identical EDID).
 std::vector<MttMode> MttModesForHello(uint32_t helloW, uint32_t helloH);
 
+// R1: the EDID DTD list (max 4) with orientation coverage - native landscape
+// (preferred, so the physical size and the preferred-mode flag stay put),
+// native portrait, then one scaled pair. Keeps BuildMttEdid inside its 4-slot
+// budget while telling Windows about both orientations.
+std::vector<MttMode> MttEdidModesForHello(uint32_t helloW, uint32_t helloH);
+
+// R1: every mode of `landscape` plus its rotation, landscape first. This is
+// what goes into vdd_settings.xml <resolutions> (the IddCx mode source), so a
+// rotation never has to rewrite the config, reload the driver or ask for UAC.
+std::vector<MttMode> MttModesBothOrientations(const std::vector<MttMode>& landscape);
+
 // EDID 1.3 (128 bytes) for `modes`: fixed MTT / 0x1337 / serial "ODW1",
 // CVT-RB-ish DTD per mode (preferred first), physical size from the preferred
 // mode (~265 ppi), unused slots = monitor name / dummy, checksum. Empty on
@@ -55,8 +66,10 @@ std::vector<uint8_t> BuildMttEdid(const std::vector<MttMode>& modes);
 // Fallback list when no hello size is known (= MttModesForHello(2360, 1640)).
 std::vector<MttMode> BakedMttModes();
 
-// Modes the driver currently offers (live XML <resolutions>, preferred first);
-// BakedMttModes when unreadable. Used to validate a saved mode.
+// Modes the driver currently offers (live XML <resolutions>, in file order,
+// preferred first); BakedMttModes when unreadable. Since R1 the list keeps
+// both orientations as written, so callers that care about orientation must
+// compare exactly (ModeOfferedExact-style), not orientation-agnostically.
 std::vector<MttMode> CurrentMttModes();
 
 // Install/refresh C:\VirtualDisplayDriver\user_edid.bin with the 11" default EDID,
@@ -156,10 +169,11 @@ bool SaveMttDisplayTopology(const std::string& logTag);
 bool SaveMttDisplayTopologyIfUserChange(const std::string& logTag);
 
 // True when mtt_display.json has a usable width x height that the current
-// iPad's EDID offers (hz optional; 0 -> caller picks a default). A mode saved
-// for a different iPad size returns false so the caller uses the preferred
-// mode. Does not touch the desktop.
-bool QueryMttSavedMode(uint32_t& width, uint32_t& height, uint32_t& hz);
+// iPad's EDID offers (hz optional; 0 -> caller picks a default), plus the
+// orientation flag the surface was saved with (DMDO_DEFAULT when absent).
+// A mode saved for a different iPad size returns false so the caller uses the
+// preferred mode. Does not touch the desktop.
+bool QueryMttSavedMode(uint32_t& width, uint32_t& height, uint32_t& hz, DWORD* orientation = nullptr);
 
 // After CDS attach: find the MTT head by identity and reapply saved x,y and
 // mode (WxH@hz) when available. No-op when nothing saved yet. Logs

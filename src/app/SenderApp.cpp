@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <climits>
 #include <algorithm>
+#include <deque>
 #include <set>
 #include <cstdio>
 #include <cstring>
@@ -33,7 +34,10 @@
 #include "display/VirtualDisplay.h"
 #include "encode/H264Encoder.h"
 #include "input/InputInjector.h"
+#include "display/DualScreen.h"
+#include "net/Ble.h"
 #include "net/Connection.h"
+#include "net/Mdns.h"
 #include "net/UsbMux.h"
 #include "net/CursorMessages.h"
 #include "net/CursorUdp.h"
@@ -51,6 +55,11 @@ constexpr int kReconnectDelayMs = 2000;
 constexpr int kNoHelloBackoffMinMs = 500;    // first retry after a link that closed before hello
 constexpr int kNoHelloBackoffMaxMs = 30000;  // cap: an iPad with the app closed is checked twice a minute
 
+// C4: reconnect backoff for a link that never came up (dial failure), with
+// jitter so several senders do not retry in lockstep.
+constexpr int kDialBackoffMinMs = 500;
+constexpr int kDialBackoffMaxMs = 30000;
+
 // Exponential backoff for links that accept and close without a hello (iPad
 // app backgrounded, usbmux forward to a closed port): 0.5s, 1s, 2s ... 30s.
 int NoHelloBackoffMs(int failures)
@@ -60,10 +69,90 @@ int NoHelloBackoffMs(int failures)
         ms *= 2;
     return (std::min)(ms, kNoHelloBackoffMaxMs);
 }
+
+// C4: backoff for a link that never came up at all (dial failure), with
+// jitter so several senders waiting on the same iPad do not retry in lockstep.
+int DialBackoffMs(int failures)
+{
+    int ms = kDialBackoffMinMs;
+    for (int i = 1; i < failures && ms < kDialBackoffMaxMs; ++i)
+        ms *= 2;
+    ms = (std::min)(ms, kDialBackoffMaxMs);
+    const uint32_t jitter = static_cast<uint32_t>(ms / 4); // +-25%
+    const uint32_t r = jitter ? static_cast<uint32_t>(GetTickCount()) % (2 * jitter) : 0;
+    return ms - static_cast<int>(jitter) + static_cast<int>(r);
+}
+
+// C4: set by the link watcher when the network changes or an iPad announces
+// itself; a waiting sender cuts its backoff short instead of sitting it out.
+std::atomic<bool> g_retryNow{false};
+
+// Process-wide watcher: joins the mDNS group on every interface and listens
+// for announcements plus IPv4 address-table changes. Started once, joined at
+// process exit (a detached thread here would race static destruction).
+struct LinkWatcher {
+    HANDLE stop = nullptr;
+    HANDLE wake = nullptr;
+    std::thread thread;
+
+    LinkWatcher()
+    {
+        stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        wake = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        thread = std::thread([this] {
+            MdnsListener listener;
+            for (;;) {
+                std::vector<MdnsReceiver> heard;
+                const MdnsListener::Event ev = listener.Wait(stop, wake, heard);
+                if (ev == MdnsListener::Event::Stop)
+                    break;
+                g_retryNow = true;
+            }
+        });
+    }
+    ~LinkWatcher()
+    {
+        if (stop)
+            SetEvent(stop);
+        if (thread.joinable())
+            thread.join();
+        if (stop)
+            CloseHandle(stop);
+        if (wake)
+            CloseHandle(wake);
+    }
+};
+
+void StartLinkWatcher()
+{
+    static LinkWatcher watcher;
+    (void)watcher;
+}
 constexpr int kKeepaliveMs = 1000;       // max silence on a static screen; well under the iPad's ~5s watchdog
 constexpr int kWrongSizeGraceMs = 3000;  // how long the monitor may sit on a foreign size before we rebuild it
 constexpr int kBlockedRetryMs = 5000;    // how often a waiting iPad checks whether the display is free again
-constexpr int kCursorUdpAckMs = 5000;    // drop UDP and stay on TCP if no cursorAck (PROTOCOL 6.3)
+constexpr int kCursorUdpAckMs = 2500;    // C5: drop UDP and stay on TCP if no cursorAck (PROTOCOL 6.3)
+constexpr int kCursorProbeMs = 400;      // C5: re-probe the UDP channel while it is unconfirmed
+
+// R5: an iPad sends a burst of hellos while it settles on a new orientation
+// (rotation animation, Split View drag). Rebuilding on each one is what made
+// rotation flash and stall; the switch happens once the size has been stable
+// for kRotateSettleMs, and a cooldown keeps a second burst from undoing it.
+constexpr int kRotateSettleMs = 150;
+constexpr int kRotateCooldownMs = 300;
+
+// C2: the send queue holds at most this many access units. A full queue drops
+// its OLDEST entry (never the newest) and forces a keyframe, so latency cannot
+// accumulate behind a congested link.
+constexpr size_t kSendQueueCap = 2;
+// C2: an AU that waited longer than this in the queue is stale - the receiver
+// would show a picture that is already behind the desktop. Drop it.
+constexpr int kMaxAuAgeMs = 150;
+
+// C3: quality ladder rungs, in the order they are given up:
+//   0 native -> 1 bitrate step -> 2 30 fps cap -> 3 half raster
+constexpr int kLadderMaxLevel = 3;
+constexpr int kLadderRecoverMs = 8000; // quiet stretch before climbing back one rung
 
 // Only one panel size may be on the air at a time.
 //
@@ -167,26 +256,154 @@ uint32_t Align16Clamp(int32_t v, uint32_t fallback)
 
 // Pad NV12 up to encoder size (16-ceil of capture). Floor-crop (1080->1072)
 // made every frame look like a size change and reconfigure-flashed black.
-bool PadNv12TopLeft(const std::vector<uint8_t>& src, uint32_t srcW, uint32_t srcH,
+bool PadNv12TopLeft(const uint8_t* src, uint32_t srcW, uint32_t srcH,
                     uint32_t dstW, uint32_t dstH, std::vector<uint8_t>& dst)
 {
-    if (dstW == 0 || dstH == 0 || dstW < srcW || dstH < srcH)
+    if (!src || dstW == 0 || dstH == 0 || dstW < srcW || dstH < srcH)
         return false;
-    if (srcW == dstW && srcH == dstH) {
-        dst = src;
-        return true;
-    }
-    dst.assign(dstW * dstH * 3 / 2, 0);
+    dst.assign(static_cast<size_t>(dstW) * dstH * 3 / 2, 0);
     std::fill(dst.begin() + static_cast<std::ptrdiff_t>(dstW * dstH), dst.end(),
               static_cast<uint8_t>(0x80));
     for (uint32_t y = 0; y < srcH; ++y)
-        memcpy(dst.data() + y * dstW, src.data() + y * srcW, srcW);
-    const uint8_t* srcUv = src.data() + srcW * srcH;
-    uint8_t* dstUv = dst.data() + dstW * dstH;
+        memcpy(dst.data() + y * dstW, src + static_cast<size_t>(y) * srcW, srcW);
+    const uint8_t* srcUv = src + static_cast<size_t>(srcW) * srcH;
+    uint8_t* dstUv = dst.data() + static_cast<size_t>(dstW) * dstH;
     for (uint32_t y = 0; y < srcH / 2; ++y)
-        memcpy(dstUv + y * dstW, srcUv + y * srcW, srcW);
+        memcpy(dstUv + static_cast<size_t>(y) * dstW, srcUv + static_cast<size_t>(y) * srcW, srcW);
     return true;
 }
+
+bool PadNv12TopLeft(const std::vector<uint8_t>& src, uint32_t srcW, uint32_t srcH,
+                    uint32_t dstW, uint32_t dstH, std::vector<uint8_t>& dst)
+{
+    return PadNv12TopLeft(src.data(), srcW, srcH, dstW, dstH, dst);
+}
+
+// C3: box-filter NV12 downscale by an integer factor (the last quality rung).
+// Luma and chroma are averaged over factor x factor blocks; the raster is
+// floored to whole blocks, so the result stays even for factor 2.
+bool DownscaleNv12(const uint8_t* src, uint32_t srcW, uint32_t srcH, uint32_t factor, std::vector<uint8_t>& dst)
+{
+    if (!src || factor <= 1)
+        return false;
+    const uint32_t dstW = srcW / factor;
+    const uint32_t dstH = srcH / factor;
+    if (dstW < 16 || dstH < 16 || (dstW % 2) != 0 || (dstH % 2) != 0)
+        return false;
+    dst.assign(static_cast<size_t>(dstW) * dstH * 3 / 2, 0x80);
+    const uint32_t area = factor * factor;
+    for (uint32_t y = 0; y < dstH; ++y) {
+        for (uint32_t x = 0; x < dstW; ++x) {
+            uint32_t sum = 0;
+            for (uint32_t dy = 0; dy < factor; ++dy) {
+                const uint8_t* row = src + static_cast<size_t>(y * factor + dy) * srcW + x * factor;
+                for (uint32_t dx = 0; dx < factor; ++dx)
+                    sum += row[dx];
+            }
+            dst[static_cast<size_t>(y) * dstW + x] = static_cast<uint8_t>(sum / area);
+        }
+    }
+    const uint8_t* srcUv = src + static_cast<size_t>(srcW) * srcH;
+    uint8_t* dstUv = dst.data() + static_cast<size_t>(dstW) * dstH;
+    const uint32_t uvW = srcW / 2, uvH = srcH / 2;
+    const uint32_t uvDstW = dstW / 2, uvDstH = dstH / 2;
+    // The chroma planes shrink by the same factor as luma (uvW = srcW/2 ->
+    // uvDstW = srcW/(2*factor)), so each destination chroma sample is the mean
+    // of a factor x factor block of source chroma samples.
+    const uint32_t uvArea = factor * factor;
+    for (uint32_t y = 0; y < uvDstH; ++y) {
+        for (uint32_t x = 0; x < uvDstW; ++x) {
+            uint32_t sumU = 0, sumV = 0;
+            for (uint32_t dy = 0; dy < factor; ++dy) {
+                const uint32_t sy = y * factor + dy;
+                if (sy >= uvH)
+                    break;
+                const uint8_t* row = srcUv + static_cast<size_t>(sy) * uvW;
+                for (uint32_t dx = 0; dx < factor; ++dx) {
+                    const uint32_t sx = x * factor + dx;
+                    if (sx >= uvW)
+                        break;
+                    sumU += row[sx * 2];
+                    sumV += row[sx * 2 + 1];
+                }
+            }
+            dstUv[static_cast<size_t>(y) * uvDstW * 2 + x * 2] = static_cast<uint8_t>(sumU / uvArea);
+            dstUv[static_cast<size_t>(y) * uvDstW * 2 + x * 2 + 1] = static_cast<uint8_t>(sumV / uvArea);
+        }
+    }
+    return true;
+}
+
+// R3: two H.264 encoders, prewarmed for both orientations of the panel.
+//
+// A rotation used to tear the whole pipeline down: duplication reopened, the
+// MFT rebound (a fresh hardware encoder is the slowest part), the DDI cursor
+// channel re-dialed. With both rasters already configured and probed, turning
+// the iPad swaps a pointer and asks for a keyframe - no MFT bind, no socket,
+// no DDI, no cursor re-handshake.
+//
+// The pair forwards the H264Encoder API to the active member, so the pipeline
+// code reads exactly as it did with a single encoder.
+class EncoderPair {
+public:
+    EncoderPair() = default;
+    ~EncoderPair() = default;
+    EncoderPair(const EncoderPair&) = delete;
+    EncoderPair& operator=(const EncoderPair&) = delete;
+
+    H264Encoder& Active() { return *active_; }
+    H264Encoder& Standby() { return *standby_; }
+
+    // Switch to the standby when it is already configured for exactly this
+    // raster (padded or not). Returns false when it has to be reconfigured.
+    bool SwapTo(uint32_t capW, uint32_t capH, uint32_t paddedW, uint32_t paddedH)
+    {
+        if (!standby_->IsConfigured())
+            return false;
+        const uint32_t w = standby_->Width(), h = standby_->Height();
+        if (!((w == paddedW && h == paddedH) || (w == capW && h == capH)))
+            return false;
+        std::swap(active_, standby_);
+        active_->RequestKeyFrame();
+        return true;
+    }
+
+    // ---- H264Encoder forwarding (active member) ---------------------------
+    bool Configure(uint32_t width, uint32_t height, uint32_t fps, uint32_t bitrateBps, uint32_t qualityVsSpeed,
+                   uint32_t gopSeconds, bool useQualityRc, uint32_t rcQuality)
+    {
+        return active_->Configure(width, height, fps, bitrateBps, qualityVsSpeed, gopSeconds, useQualityRc,
+                                  rcQuality);
+    }
+    bool UpdateBitrate(uint32_t peak, uint32_t mean) { return active_->UpdateBitrate(peak, mean); }
+    bool UsesQualityRc() const { return active_->UsesQualityRc(); }
+    std::vector<EncodedFrame> EncodeNv12(const uint8_t* nv12, size_t size) { return active_->EncodeNv12(nv12, size); }
+    std::vector<EncodedFrame> EncodeDxgiNv12(ID3D11Texture2D* nv12) { return active_->EncodeDxgiNv12(nv12); }
+    void RequestKeyFrame() { active_->RequestKeyFrame(); }
+    bool IsConfigured() const { return active_->IsConfigured(); }
+    uint32_t Width() const { return active_->Width(); }
+    uint32_t Height() const { return active_->Height(); }
+    std::wstring MftName() const { return active_->MftName(); }
+    bool IsIntelQsv() const { return active_->IsIntelQsv(); }
+    bool TookAsyncTimeout() const { return active_->TookAsyncTimeout(); }
+    int ConsecutiveAsyncTimeouts() const { return active_->ConsecutiveAsyncTimeouts(); }
+    std::vector<EncodedFrame> CollectPending() { return active_->CollectPending(); }
+    bool FlushDiscard(int& ready, int& keys, int& inMft) { return active_->FlushDiscard(ready, keys, inMft); }
+    void SetAllowHardware(bool allow) { active_->SetAllowHardware(allow); }
+    bool EnsureIntelEncoderDevice() { return active_->EnsureIntelEncoderDevice(); }
+    bool AdoptD3DDevice(ID3D11Device* device, ID3D11DeviceContext* context)
+    {
+        return active_->AdoptD3DDevice(device, context);
+    }
+    bool UsesDxgiInput() const { return active_->UsesDxgiInput(); }
+    ID3D11Device* D3DDevice() const { return active_->D3DDevice(); }
+
+private:
+    H264Encoder a_;
+    H264Encoder b_;
+    H264Encoder* active_ = &a_;
+    H264Encoder* standby_ = &b_;
+};
 
 uint32_t Align16Ceil(uint32_t v)
 {
@@ -490,13 +707,28 @@ void SenderApp::RunBlocking(std::string ip, uint16_t port)
 void SenderApp::InterruptibleSleep(int ms)
 {
     // Poll the stop flag in short slices so Stop() doesn't wait a full delay.
+    // C4: a link change (a new network, an iPad announcing itself, a cable
+    // being plugged in) cuts the wait short, so the retry happens while the
+    // user is actually looking at it instead of at the end of a 30 s backoff.
     constexpr int slice = 100;
-    for (int waited = 0; waited < ms && !stopRequested_; waited += slice)
+    const uint64_t usbGenAtStart = UsbMuxEventGeneration();
+    for (int waited = 0; waited < ms && !stopRequested_; waited += slice) {
+        if (waited >= 300) {
+            if (g_retryNow.exchange(false))
+                return;
+            if (UsbMuxEventGeneration() != usbGenAtStart)
+                return;
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(slice));
+    }
 }
 
 void SenderApp::RunLoop(std::string ip, uint16_t port)
 {
+    // C4: one process-wide watcher for network changes / mDNS announcements,
+    // so every waiting sender retries as soon as the link is usable again.
+    StartLinkWatcher();
+
     // One connection per iPad, machine-wide: a per-IP named mutex. A second
     // instance (CLI or tray) aimed at the same iPad backs off instead of
     // fighting over its single listening socket and the virtual display.
@@ -514,10 +746,12 @@ void SenderApp::RunLoop(std::string ip, uint16_t port)
 
     // Declaration order matters for teardown: H264Encoder's ctor initializes
     // COM (MTA) + Media Foundation for this thread and its dtor uninitializes
-    // them. Locals are destroyed in reverse, so the encoder is declared FIRST
-    // (destroyed LAST) — otherwise DesktopDuplication's D3D11/DXGI COM objects
-    // would be released after CoUninitialize(), an access violation on Stop().
-    H264Encoder encoder;
+    // them. Locals are destroyed in reverse, so the encoder pair is declared
+    // FIRST (destroyed LAST) — otherwise DesktopDuplication's D3D11/DXGI COM
+    // objects would be released after CoUninitialize(), an access violation on
+    // Stop(). R3: both members live for the whole session; one is active and
+    // the other stays prewarmed for the transposed raster.
+    EncoderPair encoder;
     // Virtual display driver behind the head (MTT or Parsec, see
     // DisplayBackend.h). Between encoder and dup on purpose: the duplication
     // must be released before the head goes away. Picked per connection
@@ -545,9 +779,17 @@ void SenderApp::RunLoop(std::string ip, uint16_t port)
     // Fixed per build: the capture loop compares against it, so a fallback to
     // another MFT at the same padded size does not look like a resize.
     std::atomic<bool> encodePadded{false};
-    auto buildPipeline = [&](uint32_t width, uint32_t height, BuildReason reason = BuildReason::Hello) {
-        // Caller holds pipelineMutex.
-        ++pipelineGen;
+    // C3: capture downscale factor (1 = native raster). Only the last ladder
+    // rung uses it, and only on the CPU path.
+    std::atomic<uint32_t> encodeScale{1};
+    // C3 ladder state: 0 native, 1 bitrate step, 2 30 fps cap, 3 half raster.
+    int ladderLevel = 0;
+    uint32_t ladderFpsCap = 0;
+    std::chrono::steady_clock::time_point lastCongestion{};
+    std::chrono::steady_clock::time_point lastLadderChange{};
+
+    // Bring the head up at width x height and reopen the duplication on it.
+    auto prepareHead = [&](uint32_t width, uint32_t height, BuildReason reason) -> bool {
         dup.Close();
         if (!backend || !backend->Prepare(width, height, reason))
             return false;
@@ -562,65 +804,64 @@ void SenderApp::RunLoop(std::string ip, uint16_t port)
             Logf(ip, "input rect %ls L=%ld T=%ld R=%ld B=%ld\n", headName.c_str(), r.left, r.top, r.right,
                  r.bottom);
         }
-        // Bind encoder here (not later on size-flip with HW disabled): QSV needs
-        // an Intel D3D device + SET_D3D_MANAGER before the first Configure.
-        // Prefer the capture device when it is Intel so VideoProcessor
-        // NV12 and QSV share one D3D11 device — no CPU BGRA->NV12 bounce.
-        // Encode to the size the caller requested (capture WxH that triggered
-        // rebuild). Open() ModeDesc often stays hello landscape while DXGI
-        // frames are portrait after rotate - trusting ModeDesc flash-loops.
-        uint32_t encW = EvenCeil(width);
-        uint32_t encH = EvenCeil(height);
-        if (!encW || !encH) {
-            encW = EvenCeil(dup.Width() ? dup.Width() : 1920);
-            encH = EvenCeil(dup.Height() ? dup.Height() : 1080);
-        } else if (dup.Width() && dup.Height() &&
-                   (EvenCeil(dup.Width()) != encW || EvenCeil(dup.Height()) != encH)) {
-            Logf(ip, "Open ModeDesc %ux%u != requested encode %ux%u - using requested\n",
-                 dup.Width(), dup.Height(), encW, encH);
-        }
-        gpuNv12Path = false;
-        encoder.SetAllowHardware(true);
-        {
-            // Share the capture device with the encoder whatever its vendor;
-            // without one, a separate Intel device still serves QSV.
-            bool haveEncoderD3d = false;
-            if (dup.Device() && dup.Context() && encoder.AdoptD3DDevice(dup.Device(), dup.Context()))
+        // Bind the encoders here (not later on size-flip with HW disabled): QSV
+        // needs an Intel D3D device + SET_D3D_MANAGER before the first Configure.
+        // Prefer the capture device when it is Intel so VideoProcessor NV12 and
+        // QSV share one D3D11 device — no CPU BGRA->NV12 bounce. R3: both
+        // members get it, so the standby can take over without a rebind.
+        encoder.Active().SetAllowHardware(true);
+        encoder.Standby().SetAllowHardware(true);
+        bool haveEncoderD3d = false;
+        if (dup.Device() && dup.Context()) {
+            if (encoder.Active().AdoptD3DDevice(dup.Device(), dup.Context()))
                 haveEncoderD3d = true;
-            else if (encoder.EnsureIntelEncoderDevice())
-                haveEncoderD3d = true;
-            if (!haveEncoderD3d)
-                Logf(ip, "no D3D device for the encoder - HW encode may use system memory or fall back\n");
+            (void)encoder.Standby().AdoptD3DDevice(dup.Device(), dup.Context());
         }
-        // Whole macroblocks first: QSV is tried first and wants them. Any
-        // other encoder is moved to the even capture size, so the iPad gets
-        // the desktop pixel for pixel instead of a padding strip - unless that
-        // binds a different MFT (QSV taking it, or hardware refusing it).
-        const uint32_t capW = encW, capH = encH; // what the desktop fills
+        if (!haveEncoderD3d) {
+            if (encoder.Active().EnsureIntelEncoderDevice())
+                haveEncoderD3d = true;
+            (void)encoder.Standby().EnsureIntelEncoderDevice();
+        }
+        if (!haveEncoderD3d)
+            Logf(ip, "no D3D device for the encoder - HW encode may use system memory or fall back\n");
+        return true;
+    };
+
+    // Configure one encoder for a capture raster. Whole macroblocks first: QSV
+    // wants them; any other encoder is moved to the even capture size so the
+    // iPad gets the desktop pixel for pixel instead of a padding strip -
+    // unless that binds a different MFT. outW/outH receive what was used.
+    auto configureEncoder = [&](H264Encoder& e, uint32_t capW, uint32_t capH, uint32_t& outW,
+                                uint32_t& outH) -> bool {
         auto configure = [&](uint32_t w, uint32_t h) {
-            return encoder.Configure(w, h, kFps, sessionEncode.peakBitrateBps, sessionEncode.qualityVsSpeed,
-                                     sessionEncode.gopSeconds, sessionEncode.useQualityRc,
-                                     sessionEncode.rcQuality);
+            return e.Configure(w, h, kFps, sessionEncode.peakBitrateBps, sessionEncode.qualityVsSpeed,
+                               sessionEncode.gopSeconds, sessionEncode.useQualityRc, sessionEncode.rcQuality);
         };
-        encW = Align16Ceil(capW);
-        encH = Align16Ceil(capH);
-        if (!configure(encW, encH)) {
-            Logf(ip, "encoder Configure failed (%ux%u)\n", encW, encH);
+        outW = Align16Ceil(capW);
+        outH = Align16Ceil(capH);
+        if (!configure(outW, outH)) {
+            Logf(ip, "encoder Configure failed (%ux%u)\n", outW, outH);
             return false;
         }
-        if (!encoder.IsIntelQsv() && (encW != capW || encH != capH)) {
-            const std::wstring paddedMft = encoder.MftName();
-            if (configure(capW, capH) && encoder.MftName() == paddedMft) {
-                encW = capW;
-                encH = capH;
+        if (!e.IsIntelQsv() && (outW != capW || outH != capH)) {
+            const std::wstring paddedMft = e.MftName();
+            if (configure(capW, capH) && e.MftName() == paddedMft) {
+                outW = capW;
+                outH = capH;
             } else {
-                encoder.SetAllowHardware(true); // a miss above may have pinned software
-                if (!configure(encW, encH)) {
-                    Logf(ip, "encoder Configure failed (%ux%u)\n", encW, encH);
+                e.SetAllowHardware(true); // a miss above may have pinned software
+                if (!configure(outW, outH)) {
+                    Logf(ip, "encoder Configure failed (%ux%u)\n", outW, outH);
                     return false;
                 }
             }
         }
+        return true;
+    };
+
+    // Everything that depends on the final encode raster: padding, the content
+    // fractions input/cursor mapping use, the GPU converter and the first IDR.
+    auto finishPipeline = [&](uint32_t capW, uint32_t capH, uint32_t encW, uint32_t encH) {
         encodePadded = encW != capW || encH != capH;
         if (encodePadded)
             Logf(ip, "encoding %ux%u padded to %ux%u (whole macroblocks)\n", capW, capH, encW, encH);
@@ -630,8 +871,10 @@ void SenderApp::RunLoop(std::string ip, uint16_t port)
         // VBR only: Configure seeds mean ~60%; push preset mean (Speed/Balanced).
         if (!sessionEncode.useQualityRc)
             encoder.UpdateBitrate(sessionEncode.peakBitrateBps, sessionEncode.meanBitrateBps);
-        if (encoder.UsesDxgiInput() && encoder.D3DDevice() && encoder.D3DDevice() == dup.Device() &&
-            dup.EnsureGpuNv12Converter(encoder.Width(), encoder.Height())) {
+        gpuNv12Path = false;
+        // The scaled raster (C3) has no GPU converter path: it is CPU-only.
+        if (encodeScale.load() == 1 && encoder.UsesDxgiInput() && encoder.D3DDevice() &&
+            encoder.D3DDevice() == dup.Device() && dup.EnsureGpuNv12Converter(encoder.Width(), encoder.Height())) {
             gpuNv12Path = true;
             Logf(ip, "GPU NV12 path active (VideoProcessor BGRA->NV12 on capture/QSV device)\n");
             haveGpuDesktopFrame = false;
@@ -663,6 +906,105 @@ void SenderApp::RunLoop(std::string ip, uint16_t port)
                      mft.c_str());
             }
         }
+    };
+
+    // C3: apply a quality rung. Rung 1 is the existing Dynamic bitrate step
+    // (handled where backpressure is seen); rung 2 caps the frame rate, rung 3
+    // halves the encoded raster. Never touches the socket or the DDI channel.
+    auto applyLadderLevel = [&](int level) -> bool {
+        ladderLevel = level;
+        ladderFpsCap = level >= 2 ? 30u : 0u;
+        const uint32_t wantScale = level >= 3 ? 2u : 1u;
+        if (wantScale == encodeScale.load())
+            return true;
+        const uint32_t capW = EvenCeil(dup.Width()) / wantScale;
+        const uint32_t capH = EvenCeil(dup.Height()) / wantScale;
+        if (!capW || !capH) {
+            Logf(ip, "quality ladder: %ux%u is too small to scale\n", dup.Width(), dup.Height());
+            return false;
+        }
+        uint32_t encW = 0, encH = 0;
+        if (!configureEncoder(encoder.Active(), capW, capH, encW, encH)) {
+            encodeScale = 1;
+            return false;
+        }
+        encodeScale = wantScale;
+        finishPipeline(capW, capH, encW, encH);
+        encoder.RequestKeyFrame();
+        Logf(ip, "quality ladder rung %d: encoding %ux%u (capture %ux%u)\n", level, encW, encH, dup.Width(),
+             dup.Height());
+        return true;
+    };
+
+    auto buildPipeline = [&](uint32_t width, uint32_t height, BuildReason reason = BuildReason::Hello) -> bool {
+        // Caller holds pipelineMutex.
+        ++pipelineGen;
+        if (!prepareHead(width, height, reason))
+            return false;
+        // Encode to the size the caller requested (capture WxH that triggered
+        // the rebuild). Open() ModeDesc often stays hello landscape while DXGI
+        // frames are portrait after rotate - trusting ModeDesc flash-loops.
+        uint32_t capW = EvenCeil(width);
+        uint32_t capH = EvenCeil(height);
+        if (!capW || !capH) {
+            capW = EvenCeil(dup.Width() ? dup.Width() : 1920);
+            capH = EvenCeil(dup.Height() ? dup.Height() : 1080);
+        } else if (dup.Width() && dup.Height() &&
+                   (EvenCeil(dup.Width()) != capW || EvenCeil(dup.Height()) != capH)) {
+            Logf(ip, "Open ModeDesc %ux%u != requested encode %ux%u - using requested\n",
+                 dup.Width(), dup.Height(), capW, capH);
+        }
+        encodeScale = 1; // a rebuild always starts from the native raster
+        uint32_t encW = 0, encH = 0;
+        if (!configureEncoder(encoder.Active(), capW, capH, encW, encH))
+            return false;
+        // R3: prewarm the transposed raster on the standby encoder, so turning
+        // the iPad later is a pointer swap instead of an MFT bind.
+        if (capW != capH) {
+            uint32_t sw = 0, sh = 0;
+            if (configureEncoder(encoder.Standby(), capH, capW, sw, sh)) {
+                encoder.Standby().RequestKeyFrame();
+                Logf(ip, "standby encoder prewarmed for %ux%u\n", sw, sh);
+            } else {
+                Logf(ip, "standby encoder not prewarmed - a rotation reconfigures in place\n");
+            }
+        }
+        finishPipeline(capW, capH, encW, encH);
+        if (ladderLevel > 0)
+            (void)applyLadderLevel(ladderLevel);
+        return true;
+    };
+
+    // R3 + R6: the rotation path. The head rotates in place (R2), the
+    // duplication reopens on the new geometry and the encoder swaps to the
+    // prewarmed one - no MFT bind, no socket, no DDI, no cursor re-handshake,
+    // and the input mapping is refreshed before the next touch arrives.
+    auto rotatePipeline = [&](uint32_t width, uint32_t height) -> bool {
+        // Caller holds pipelineMutex.
+        ++pipelineGen;
+        if (!prepareHead(width, height, BuildReason::Hello))
+            return false;
+        uint32_t capW = EvenCeil(width);
+        uint32_t capH = EvenCeil(height);
+        if (!capW || !capH) {
+            capW = EvenCeil(dup.Width() ? dup.Width() : 1920);
+            capH = EvenCeil(dup.Height() ? dup.Height() : 1080);
+        }
+        encodeScale = 1;
+        uint32_t encW = 0, encH = 0;
+        if (encoder.SwapTo(capW, capH, Align16Ceil(capW), Align16Ceil(capH))) {
+            encW = encoder.Width();
+            encH = encoder.Height();
+            Logf(ip, "rotation: switched to the prewarmed encoder (%ux%u)\n", encW, encH);
+        } else {
+            Logf(ip, "rotation: no prewarmed encoder for %ux%u - reconfiguring in place\n", capW, capH);
+            if (!configureEncoder(encoder.Active(), capW, capH, encW, encH))
+                return false;
+        }
+        finishPipeline(capW, capH, encW, encH);
+        encoder.RequestKeyFrame(); // the receiver must not see a P-frame first
+        if (ladderLevel > 0)
+            (void)applyLadderLevel(ladderLevel);
         return true;
     };
 
@@ -685,6 +1027,9 @@ void SenderApp::RunLoop(std::string ip, uint16_t port)
 
     bool blockedLogged = false; // the wait message belongs in the log once, not every retry
     int noHelloFailures = 0;    // consecutive links that closed before a hello (backoff)
+    int dialFailures = 0;       // C4: consecutive dials that never connected (backoff + jitter)
+    uint64_t lastBleAttemptMs = 0; // B1/B2: last BLE rediscovery attempt (throttled to 1/min)
+    bool pipelineFailedOnce = false; // C7: preflight the encoder before the next attempt
     // USB matching (see PickUsbForEntry): the id this entry's iPad presents.
     std::string knownId = EntryId();
     bool forceWifiOnce = false;           // last USB pick was the wrong iPad
@@ -797,10 +1142,69 @@ while (!stopRequested_) {
             conn = Connection::Connect(ip, port);
         }
         if (!conn) {
-            Logf(ip, "connect failed, retrying in %dms\n", kReconnectDelayMs);
-            InterruptibleSleep(kReconnectDelayMs);
+            // S2: the iPad may simply have a new DHCP address. Re-resolve it by
+            // its Bonjour id before backing off, and remember the new address so
+            // the tray shows what is actually being used.
+            if (!knownId.empty() && !IsUsbLikeHost(ip)) {
+                const std::string beforeMdns = ip;
+                for (const MdnsReceiver& r : BrowseReceivers(600)) {
+                    if (r.id != knownId || r.address.empty() || r.address == ip)
+                        continue;
+                    Logf(ip, "iPad %s is at %s now (was %s) - following it\n", knownId.c_str(), r.address.c_str(),
+                         ip.c_str());
+                    Config cfg = Config::Load();
+                    for (size_t i = 0; i < cfg.devices.size(); ++i) {
+                        if (i >= cfg.deviceIds.size() || cfg.deviceIds[i] != knownId)
+                            continue;
+                        const size_t sp = cfg.devices[i].find(' ');
+                        const std::string nick = sp == std::string::npos ? std::string() : cfg.devices[i].substr(sp);
+                        cfg.devices[i] = r.address + nick;
+                        cfg.Save();
+                        break;
+                    }
+                    ip = r.address;
+                    break;
+                }
+                // B1+B2 fallback: AP isolation / guest Wi-Fi can also block mDNS.
+                // Only with bleDiscovery on and an id we trust (never guess an
+                // address for an entry without a device id). Throttled to 1/min.
+                if (ip == beforeMdns) {
+                    const uint64_t nowMs = GetTickCount64();
+                    if (nowMs - lastBleAttemptMs >= 60000 && Config::Load().bleDiscovery) {
+                        lastBleAttemptMs = nowMs;
+                        std::string bleEndpoint, via;
+                        if (BleFindEndpointById(knownId, 4000, bleEndpoint, via)) {
+                            std::string h;
+                            uint16_t blePort = 0;
+                            if (BleParseEndpoint(bleEndpoint, h, blePort) && h != ip) {
+                                Logf(ip, "iPad %s found over Bluetooth LE at %s via %s - following it\n",
+                                     knownId.c_str(), bleEndpoint.c_str(), via.c_str());
+                                Config cfg = Config::Load();
+                                for (size_t i = 0; i < cfg.devices.size(); ++i) {
+                                    if (i >= cfg.deviceIds.size() || cfg.deviceIds[i] != knownId)
+                                        continue;
+                                    const size_t sp = cfg.devices[i].find(' ');
+                                    const std::string nick =
+                                        sp == std::string::npos ? std::string() : cfg.devices[i].substr(sp);
+                                    cfg.devices[i] = h + nick;
+                                    cfg.Save();
+                                    break;
+                                }
+                                ip = h;
+                            }
+                        } else {
+                            Logf(ip, "Bluetooth LE fallback did not find iPad %s\n", knownId.c_str());
+                        }
+                    }
+                }
+            }
+            ++dialFailures;
+            const int waitMs = DialBackoffMs(dialFailures);
+            Logf(ip, "connect failed, retrying in %dms\n", waitMs);
+            InterruptibleSleep(waitMs);
             continue;
         }
+        dialFailures = 0;
         ActiveConn activeConn(this, &*conn);
         SetTransport(usbSession ? Transport::Usb : Transport::Wifi);
         if (usbSession) {
@@ -902,6 +1306,20 @@ while (!stopRequested_) {
         backend->BeginConnection(helloW > 0 ? static_cast<uint32_t>(helloW) : 0,
                                  helloH > 0 ? static_cast<uint32_t>(helloH) : 0);
 
+        // C7: after a failed build, probe the encoder for this raster before
+        // taking the display again. It separates "no encoder takes this panel"
+        // from a capture or network problem, and costs one MFT bind - only on
+        // the retry, never on a healthy connect.
+        if (pipelineFailedOnce) {
+            pipelineFailedOnce = false;
+            const uint32_t pw = HelloDim(backend->Kind(), helloW, 1920);
+            const uint32_t ph = HelloDim(backend->Kind(), helloH, 1080);
+            H264Encoder probe;
+            const bool probeOk = probe.Configure(pw, ph);
+            Logf(ip, "preflight: encoder for %ux%u: %ls (%s)\n", pw, ph,
+                 probe.IsConfigured() ? probe.MftName().c_str() : L"none", probeOk ? "ok" : "FAILED");
+        }
+
         // Only iPads of the panel size that is already on the air may join (see
         // AcquirePanel). A different one hangs up and keeps checking back, so
         // it starts by itself once the other iPad disconnects.
@@ -974,6 +1392,7 @@ while (!stopRequested_) {
                 panel.held = false;
                 backend->OnPipelineFailed(ReleasePanel());
             }
+            pipelineFailedOnce = true; // C7: probe the encoder before retrying
             InterruptibleSleep(kReconnectDelayMs);
             continue;
         }
@@ -1001,13 +1420,13 @@ while (!stopRequested_) {
         std::atomic<bool> cursorForce{false}; // shape changed: resend position now
         uint64_t cursorSeq = 0;                // under cursorNetMutex
         std::chrono::steady_clock::time_point cursorUdpOpened{};
+        std::chrono::steady_clock::time_point lastCursorProbe{}; // C5: timer-driven re-probe
         bool cursorUdpGaveUp = false;
 
                 // Receiver ping → pong (PROTOCOL 8.1). Reader must not write the
         // socket (interleaves with video); queue t values for the capture loop.
         std::mutex pongMutex;
         std::vector<double> pendingPongTs;
-        auto lastSenderPing = std::chrono::steady_clock::now();
         constexpr int kSenderPingMs = 2000;
 
         // Touch/pen/scroll target the capture head; follow live moves.
@@ -1023,6 +1442,35 @@ while (!stopRequested_) {
                 loggedInputRect = true;
             }
         };
+
+        // R5: a hello that changes the surface is recorded here and applied by
+        // the capture loop once the size has been stable for kRotateSettleMs.
+        // The reader never rebuilds the pipeline: it is the thread that has to
+        // keep answering touch/pen, and rebuilding under it is what stalled
+        // rotation. `curSurfaceW/H` is the surface on the air right now; only
+        // the capture loop writes it.
+        std::atomic<uint32_t> curSurfaceW{width};
+        std::atomic<uint32_t> curSurfaceH{height};
+        struct PendingSurface {
+            bool valid = false;
+            uint32_t w = 0;
+            uint32_t h = 0;
+            std::chrono::steady_clock::time_point at{};
+        };
+        std::mutex pendingMutex;
+        PendingSurface pendingSurface;
+        std::chrono::steady_clock::time_point rotateCooldownUntil{};
+        // After a rotation the head needs a moment before DXGI reports the new
+        // surface; the size watchdog stays out of the way until then.
+        std::chrono::steady_clock::time_point surfaceGraceUntil{};
+        bool surfaceGraceLogged = false;
+
+        // C8: liveness lives on its own thread. A rotation, a pause or a
+        // pipeline rebuild can hold pipelineMutex for seconds; with ping/pong
+        // on the capture loop the receiver's ~5s watchdog saw silence and
+        // dropped the link mid-rotation.
+        std::atomic<bool> netStop{false};
+        std::thread netThread;
 
 std::thread reader([&] {
             while (running && !stopRequested_) {
@@ -1053,14 +1501,16 @@ std::thread reader([&] {
                             rateHello = msg->hello;
                         }
                         ++rateHelloGen;
-                        // Rotation / panel-size change: rebuild. Same-size hello
-                        // again (common right after connect) must not tear down
-                        // capture+encoder under live input - that flash+crash.
+                        // R5: record the wanted surface, never rebuild here. A
+                        // rotation animation sends a burst of hellos; the
+                        // capture loop applies the last one once it has been
+                        // stable, so the pipeline is torn down exactly once.
+                        const uint32_t curW = curSurfaceW.load();
+                        const uint32_t curH = curSurfaceH.load();
                         int32_t helloW = msg->hello.pixelsWide, helloH = msg->hello.pixelsHigh;
-                        PanelSizeForHello(ip, msg->hello.id, backend->Kind(), width, height, helloW, helloH);
-                        std::lock_guard<std::mutex> lock(pipelineMutex);
-                        uint32_t w = HelloDim(backend->Kind(), helloW, width);
-                        uint32_t h = HelloDim(backend->Kind(), helloH, height);
+                        PanelSizeForHello(ip, msg->hello.id, backend->Kind(), curW, curH, helloW, helloH);
+                        uint32_t w = HelloDim(backend->Kind(), helloW, curW);
+                        uint32_t h = HelloDim(backend->Kind(), helloH, curH);
                         const int port = msg->hello.cursorPort;
                         auto retuneCursor = [&]() {
                             std::lock_guard<std::mutex> clock(cursorNetMutex);
@@ -1078,62 +1528,58 @@ std::thread reader([&] {
                                 cursorUdpConfirmed = false;
                             }
                         };
-                        if (w == width && h == height) {
+                        retuneCursor();
+                        if (w == curW && h == curH) {
+                            {
+                                std::lock_guard<std::mutex> plock(pendingMutex);
+                                pendingSurface.valid = false; // settled back on the live surface
+                            }
                             Logf(ip, "hello again: %dx%d -> size unchanged, keeping pipeline\n",
                                  msg->hello.pixelsWide, msg->hello.pixelsHigh);
-                            retuneCursor();
                             break;
                         }
                         // Split View / Slide Over (upstream #357, iPadOS 27+): the
                         // receiver reports its window size on every layout change.
                         // Mid-session a smaller window, or on Parsec a size that
-                        // would need a UAC prompt while this thread blocks, keeps
-                        // the pipeline; the receiver aspect-fits the picture. If
-                        // the window's shape flipped (iPad turned, or a landscape
-                        // iPad split into portrait panes), turn the current picture
-                        // instead: fits better, and Parsec registered that rotation
-                        // along with the size.
+                        // would need a UAC prompt, keeps the pipeline; the receiver
+                        // aspect-fits the picture. If the window's shape flipped
+                        // (iPad turned, or a landscape iPad split into portrait
+                        // panes), turn the current picture instead: fits better,
+                        // and R1 registered that rotation along with the size.
                         // A registered Parsec size is built as it is: PanelSizeForHello
                         // chose it for this window, and no UAC prompt can come.
                         const bool parsec = backend->Kind() == DisplayBackendKind::Parsec;
                         const bool registered = parsec && VirtualDisplay::IsRegistered(w, h);
                         const bool smaller =
-                            !registered && static_cast<uint64_t>(w) * h < static_cast<uint64_t>(width) * height;
+                            !registered && static_cast<uint64_t>(w) * h < static_cast<uint64_t>(curW) * curH;
                         const bool needsUac = parsec && !registered;
                         if (smaller || needsUac) {
-                            if ((w > h) == (width > height)) {
+                            if ((w > h) == (curW > curH)) {
                                 Logf(ip, "hello again: %dx%d -> %s, keeping pipeline at %ux%u\n",
                                      msg->hello.pixelsWide, msg->hello.pixelsHigh,
-                                     smaller ? "smaller window (Split View?)" : "unregistered size", width, height);
-                                retuneCursor();
+                                     smaller ? "smaller window (Split View?)" : "unregistered size", curW, curH);
                                 break;
                             }
                             Logf(ip, "hello again: %dx%d -> window shape flipped, rotating the current %ux%u\n",
-                                 msg->hello.pixelsWide, msg->hello.pixelsHigh, width, height);
-                            w = height;
-                            h = width;
+                                 msg->hello.pixelsWide, msg->hello.pixelsHigh, curW, curH);
+                            w = curH;
+                            h = curW;
                         }
-                        Logf(ip, "hello again: %dx%d -> rebuilding pipeline at %ux%u\n", msg->hello.pixelsWide,
-                               msg->hello.pixelsHigh, w, h);
-                        // Turning the iPad changes the size under the claim.
-                        // Alone that's fine; with another iPad attached the two
-                        // would be back to fighting over the one custom
-                        // resolution the driver has, so say so and carry on -
-                        // hanging up on the user for turning their iPad would
-                        // be worse.
-                        if (!RetunePanel(w, h))
-                            Logf(ip, "rotating while another iPad is attached - its picture may end up "
-                                     "letterboxed until one of you reconnects\n");
-
-                        if (buildPipeline(w, h)) {
-                            width = w;
-                            height = h;
-                            width_ = w;
-                            height_ = h;
-                            retuneCursor();
-                        } else {
-                            Logf(ip, "pipeline rebuild failed, disconnecting\n");
-                            running = false;
+                        {
+                            std::lock_guard<std::mutex> plock(pendingMutex);
+                            const bool changed =
+                                !pendingSurface.valid || pendingSurface.w != w || pendingSurface.h != h;
+                            pendingSurface.valid = true;
+                            pendingSurface.w = w;
+                            pendingSurface.h = h;
+                            if (changed) {
+                                // Restart the settle window: a burst keeps
+                                // pushing the switch out until the iPad stops
+                                // moving, which is exactly what we want.
+                                pendingSurface.at = std::chrono::steady_clock::now();
+                                Logf(ip, "hello again: %dx%d -> %ux%u pending (settling %dms)\n",
+                                     msg->hello.pixelsWide, msg->hello.pixelsHigh, w, h, kRotateSettleMs);
+                            }
                         }
                         break;
                     }
@@ -1195,6 +1641,19 @@ std::thread reader([&] {
         // A drop is "pending" until something goes out again. Guards the replay
         // below against re-arming itself on every failed attempt.
         bool dropPending = false;
+        // C2: the send queue. Capped at kSendQueueCap access units; a full
+        // queue drops its OLDEST entry, and an AU that waited longer than
+        // kMaxAuAgeMs is stale and never goes out. Latency cannot accumulate
+        // behind a congested link.
+        struct QueuedAu {
+            std::vector<uint8_t> annexB;
+            bool isKeyFrame = false;
+            int64_t capMs = 0;
+            std::chrono::steady_clock::time_point at{};
+        };
+        std::deque<QueuedAu> sendQueue;
+        bool needKeyAfterDrop = false;
+        bool queueDropLogged = false;
         auto lastBackpressure = std::chrono::steady_clock::now() - std::chrono::hours(1);
         auto lastDynamicAdjust = std::chrono::steady_clock::now() - std::chrono::hours(1);
         auto lastDynamicLog = std::chrono::steady_clock::now() - std::chrono::hours(1);
@@ -1273,6 +1732,35 @@ std::thread reader([&] {
                 const LONG x = inside ? ci.ptScreenPos.x - r.left : lastX;
                 const LONG y = inside ? ci.ptScreenPos.y - r.top : lastY;
                 const bool force = cursorForce.exchange(false);
+                // C5: the UDP channel is probed on a timer, not only when the
+                // mouse moves, and giving up on it never touches the session:
+                // positions simply stay on TCP. Waiting for a mouse move before
+                // re-probing meant an idle desktop kept a dead channel open.
+                std::string probeTcp;
+                {
+                    std::lock_guard<std::mutex> lock(cursorNetMutex);
+                    if (cursorUdp.Ready() && !cursorUdpConfirmed.load(std::memory_order_relaxed) &&
+                        !cursorUdpGaveUp) {
+                        const auto nowU = std::chrono::steady_clock::now();
+                        if (cursorUdpOpened != std::chrono::steady_clock::time_point{} &&
+                            nowU - cursorUdpOpened > std::chrono::milliseconds(kCursorUdpAckMs)) {
+                            cursorUdp.Close();
+                            cursorUdpGaveUp = true;
+                            Logf(ip, "no cursorAck within %dms - cursor positions stay on TCP (session unaffected)\n",
+                                 kCursorUdpAckMs);
+                        } else if (lastCursorProbe == std::chrono::steady_clock::time_point{} ||
+                                   nowU - lastCursorProbe > std::chrono::milliseconds(kCursorProbeMs)) {
+                            lastCursorProbe = nowU;
+                            ++cursorSeq;
+                            probeTcp = MakeCursorMessage(false, 0.0, 0.0, cursorSeq);
+                            cursorUdp.Send(reinterpret_cast<const uint8_t*>(probeTcp.data()), probeTcp.size());
+                        }
+                    }
+                }
+                if (!probeTcp.empty() &&
+                    !conn->SendFrame(reinterpret_cast<const uint8_t*>(probeTcp.data()),
+                                     static_cast<uint32_t>(probeTcp.size())))
+                    running = false;
                 if (!cursorPaused && gotInfo && (force || !haveLast || visible != lastVisible || (visible && (x != lastX || y != lastY)))) {
                     haveLast = true;
                     lastVisible = visible;
@@ -1288,18 +1776,8 @@ std::thread reader([&] {
                                                 static_cast<double>(y) / rh * contentFy, cursorSeq);
                         const bool confirmed = cursorUdpConfirmed.load(std::memory_order_relaxed);
                         udpOpen = cursorUdp.Ready();
-                        if (udpOpen) {
+                        if (udpOpen)
                             cursorUdp.Send(reinterpret_cast<const uint8_t*>(msg.data()), msg.size());
-                            if (!confirmed && !cursorUdpGaveUp &&
-                                cursorUdpOpened != std::chrono::steady_clock::time_point{} &&
-                                std::chrono::steady_clock::now() - cursorUdpOpened >
-                                    std::chrono::milliseconds(kCursorUdpAckMs)) {
-                                cursorUdp.Close();
-                                cursorUdpGaveUp = true;
-                                udpOpen = false;
-                                Logf(ip, "no cursorAck within %dms, falling back to TCP cursor\n", kCursorUdpAckMs);
-                            }
-                        }
                         sendTcp = !udpOpen || !confirmed;
                     }
                     if (sendTcp &&
@@ -1360,6 +1838,39 @@ std::thread reader([&] {
             });
         }
 
+        // C8: liveness on its own thread. A rotation (R3/R5) or a pause can
+        // hold pipelineMutex for seconds; while ping/pong lived on the capture
+        // loop the receiver's ~5s watchdog saw silence and dropped the link
+        // mid-rotation. SendFrame is thread-safe, so this only ever adds small
+        // control frames to the same serialized stream.
+        netThread = std::thread([&] {
+            auto lastPing = std::chrono::steady_clock::now();
+            while (!netStop && running && !stopRequested_) {
+                std::vector<double> toPong;
+                {
+                    std::lock_guard<std::mutex> plock(pongMutex);
+                    toPong.swap(pendingPongTs);
+                }
+                for (double tEcho : toPong) {
+                    const std::string pong = MakePongMessage(tEcho, UnixEpochMs());
+                    if (!conn->SendFrame(reinterpret_cast<const uint8_t*>(pong.data()),
+                                         static_cast<uint32_t>(pong.size()))) {
+                        running = false;
+                        break;
+                    }
+                }
+                const auto nowPing = std::chrono::steady_clock::now();
+                if (running && nowPing - lastPing >= std::chrono::milliseconds(kSenderPingMs)) {
+                    lastPing = nowPing;
+                    const std::string ping = MakeSenderPingMessage();
+                    if (!conn->SendFrame(reinterpret_cast<const uint8_t*>(ping.data()),
+                                         static_cast<uint32_t>(ping.size())))
+                        running = false;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+        });
+
         std::chrono::steady_clock::time_point wrongSizeSince{};
         bool sizeRebuildDone = false;
         bool sizeGiveUpLogged = false;
@@ -1382,6 +1893,7 @@ std::thread reader([&] {
         uint32_t fpsLimit = 60;
         uint32_t fpsLimitGen = 0;
         uint32_t fpsLimitW = 0, fpsLimitH = 0;
+        uint32_t fpsLimitLadder = 0; // C3: the cap the ladder asked for when this was computed
         // Head refresh, read at stream start and again only when something says
         // it may have changed: a pipeline rebuild (ACCESS_LOST, mode change,
         // pause resume, rotation) or a WM_DISPLAYCHANGE from the tray.
@@ -1521,6 +2033,80 @@ std::thread reader([&] {
         };
 
         while (running && !stopRequested_) {
+            // R5: apply a settled surface change. The reader only records what
+            // the iPad asked for; this is the one place a rotation happens -
+            // once per settled hello burst, and never inside the cooldown, so a
+            // rotation animation costs one switch instead of five rebuilds.
+            {
+                PendingSurface want{};
+                {
+                    std::lock_guard<std::mutex> plock(pendingMutex);
+                    if (pendingSurface.valid)
+                        want = pendingSurface;
+                }
+                const auto nowRot = std::chrono::steady_clock::now();
+                // Never while paused: a locked / secure desktop must not have
+                // its overlay rebuilt underneath it. The pending surface simply
+                // waits for the resume.
+                if (!paused && want.valid && nowRot - want.at >= std::chrono::milliseconds(kRotateSettleMs) &&
+                    nowRot >= rotateCooldownUntil) {
+                    std::lock_guard<std::mutex> lock(pipelineMutex);
+                    {
+                        std::lock_guard<std::mutex> plock(pendingMutex);
+                        if (!pendingSurface.valid || pendingSurface.w != want.w || pendingSurface.h != want.h)
+                            continue; // a newer hello landed: wait for it to settle
+                        pendingSurface.valid = false;
+                    }
+                    const uint32_t fromW = curSurfaceW.load(), fromH = curSurfaceH.load();
+                    Logf(ip, "rotation: %ux%u -> %ux%u\n", fromW, fromH, want.w, want.h);
+                    // A head cloned with a real screen shares one desktop
+                    // surface: applying the iPad's size to it would resize and
+                    // rotate the user's own monitor. Refuse and say why.
+                    if (od::QueryDualScreenState().ipadClonedWithPhysical) {
+                        Logf(ip, "rotation skipped: the iPad screen is cloned with your real screen - "
+                                 "use the tray menu (iPad screen) to make it an extension first\n");
+                        continue;
+                    }
+                    // Turning the iPad changes the size under the claim. Alone
+                    // that is fine; with another iPad attached the two would
+                    // fight over the one mode the driver has, so say so and
+                    // carry on - hanging up on the user for turning their iPad
+                    // would be worse.
+                    if (!RetunePanel(want.w, want.h))
+                        Logf(ip, "rotating while another iPad is attached - its picture may end up letterboxed "
+                                 "until one of you reconnects\n");
+                    // R3: the prewarmed encoder makes this a pointer swap; the
+                    // full rebuild is only the fallback.
+                    const bool ok = rotatePipeline(want.w, want.h) || buildPipeline(want.w, want.h);
+                    if (!ok) {
+                        Logf(ip, "rotation failed, keeping the current pipeline\n");
+                    } else {
+                        width = want.w;
+                        height = want.h;
+                        curSurfaceW = want.w;
+                        curSurfaceH = want.h;
+                        width_ = want.w;
+                        height_ = want.h;
+                        rotateCooldownUntil =
+                            std::chrono::steady_clock::now() + std::chrono::milliseconds(kRotateCooldownMs);
+                        surfaceGraceUntil = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+                        surfaceGraceLogged = false;
+                        haveGpuDesktopFrame = false;
+                        waitFirstFrameSince = {};
+                        firstFrameNudged = false;
+                        firstFrameWaitLogged = false;
+                        framePending = true;
+                        cursorForce = true;
+                        // R6: the input mapping must follow the new rect before
+                        // the next touch arrives, and the session stays up -
+                        // no pause overlay, no reconnect, no cursor re-dial.
+                        input.SetMonitorRect(backend->CurrentRect());
+                        input.SetContentFraction(contentFx, contentFy);
+                        Logf(ip, "rotation applied (%ux%u), cooldown %dms\n", want.w, want.h, kRotateCooldownMs);
+                    }
+                }
+            }
+
             std::vector<EncodedFrame> encoded;
             int64_t capMs = 0;
             // Recompute the limit on a new hello, a new encoded raster or a
@@ -1535,7 +2121,7 @@ std::thread reader([&] {
                 fpsLimitHz = hzNow;
             }
             if (hzChanged || rateHelloGen.load() != fpsLimitGen || encoder.Width() != fpsLimitW ||
-                encoder.Height() != fpsLimitH) {
+                encoder.Height() != fpsLimitH || ladderFpsCap != fpsLimitLadder) {
                 fpsLimitGen = rateHelloGen.load();
                 fpsLimitW = encoder.Width();
                 fpsLimitH = encoder.Height();
@@ -1553,6 +2139,11 @@ std::thread reader([&] {
                 uint32_t limit = (std::min)(receiverLimit, kFps);
                 if (fpsLimitHz > 0)
                     limit = (std::min)(limit, fpsLimitHz);
+                // C3 rung 2: the ladder caps the frame rate before it gives up
+                // resolution.
+                fpsLimitLadder = ladderFpsCap;
+                if (fpsLimitLadder > 0)
+                    limit = (std::min)(limit, fpsLimitLadder);
                 limit = (std::max)(limit, 1u);
                 if (limit != fpsLimit || fpsLimitGen == 1) {
                     uint32_t capsRate = 0;
@@ -1560,9 +2151,10 @@ std::thread reader([&] {
                         if (e.codec == "h264")
                             capsRate = (std::max)(capsRate, e.maxFrameRate);
                     Logf(ip, "fps limit %u (receiver %u: displayMaxFrameRate=%u, h264 videoCaps maxFrameRate=%u, %zu caps; "
-                             "encoder %u, head %u Hz, %ux%u%s)\n",
+                             "encoder %u, head %u Hz, %ux%u%s%s)\n",
                          limit, receiverLimit, rh.displayMaxFrameRate, capsRate, rh.videoCaps.size(), kFps, fpsLimitHz,
-                         fpsLimitW, fpsLimitH, sessionIgnoreDecodeBudget ? ", decode budget ignored" : "");
+                         fpsLimitW, fpsLimitH, sessionIgnoreDecodeBudget ? ", decode budget ignored" : "",
+                         fpsLimitLadder ? ", quality ladder cap" : "");
                 }
                 fpsLimit = limit;
                 slot = std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(1.0 / fpsLimit));
@@ -1810,8 +2402,13 @@ std::thread reader([&] {
                 // while nv12 still holds the previous frame. Reconfiguring on
                 // that would encode the old buffer with the new stride — one
                 // skewed frame, exactly what this is here to prevent.
-                const uint32_t capW = EvenCeil(dup.Width());
-                const uint32_t capH = EvenCeil(dup.Height());
+                const uint32_t rawW = EvenCeil(dup.Width());
+                const uint32_t rawH = EvenCeil(dup.Height());
+                // C3: the last ladder rung encodes a downscaled raster, so the
+                // target is the scaled capture, not the capture itself.
+                const uint32_t scale = encodeScale.load();
+                const uint32_t capW = rawW / scale;
+                const uint32_t capH = rawH / scale;
                 const uint32_t wantW = encodePadded ? Align16Ceil(capW) : capW;
                 const uint32_t wantH = encodePadded ? Align16Ceil(capH) : capH;
                 // Capture/encoder WxH mismatch (incl. portrait swap). Require a
@@ -1822,55 +2419,70 @@ std::thread reader([&] {
                 if (wantW && wantH && dup.HaveDesktopFrame() &&
                     (encoder.Width() != wantW || encoder.Height() != wantH)) {
                     const auto nowSz = std::chrono::steady_clock::now();
+                    // A rotation we just applied takes a moment to show up in
+                    // Desktop Duplication. Following the head here would undo
+                    // it (the old code rotated the head straight back).
+                    if (nowSz < surfaceGraceUntil) {
+                        if (!surfaceGraceLogged) {
+                            surfaceGraceLogged = true;
+                            Logf(ip, "capture %ux%u disagrees with the surface we just applied - "
+                                     "letting the head settle\n",
+                                 dup.Width(), dup.Height());
+                        }
+                        continue;
+                    }
+                    surfaceGraceLogged = false;
                     if (lastEncSizeRebuild != std::chrono::steady_clock::time_point{} &&
                         nowSz - lastEncSizeRebuild < std::chrono::milliseconds(250)) {
                         continue; // avoid rebuild thrash mid-flip
                     }
                     lastEncSizeRebuild = nowSz;
-                    // Full rebuild (not Configure-in-place). If capture is the
-                    // hello size swapped (portrait DXGI vs landscape hello),
-                    // force MTT back to hello landscape and encode hello WxH -
-                    // encoding portrait "fixes" flash but the iPad stays sideways.
-                    Logf(ip, "capture is now %ux%u (encoder had %ux%u), rebuilding pipeline\n", dup.Width(),
+                    Logf(ip, "capture is now %ux%u (encoder had %ux%u), following the head\n", dup.Width(),
                          dup.Height(), encoder.Width(), encoder.Height());
                     backend->OnLayoutMayHaveChanged();
                     haveGpuDesktopFrame = false;
-                    gpuNv12Path = false;
                     waitFirstFrameSince = {};
                     firstFrameNudged = false;
                     firstFrameWaitLogged = false;
-                    const bool swappedHello = (capW == height && capH == width);
-                    uint32_t rebuildW = capW;
-                    uint32_t rebuildH = capH;
-                    if (backend->KeepsHelloLandscape()) {
-                        // MTT: a portrait capture of the landscape hello is
-                        // forced back to landscape; any other size is adopted.
-                        if (swappedHello) {
-                            rebuildW = width;
-                            rebuildH = height;
-                            if (backend->ForceMode(rebuildW, rebuildH, kFps))
-                                Logf(ip, "capture was portrait swap of hello - forced MTT %ux%u landscape\n",
-                                     rebuildW, rebuildH);
-                            else
-                                Logf(ip, "capture was portrait swap of hello - MTT mode force failed\n");
-                        } else {
-                            width = capW;
-                            height = capH;
-                        }
-                    } else if (swappedHello) {
-                        // Parsec (upstream): a rotation made in Windows is the
-                        // user's decision and is adopted, not undone.
-                        std::swap(width, height);
+                    // R4: a rotation made on the Windows side is the user's
+                    // decision and is adopted, never undone (the old MTT path
+                    // forced the head back to the hello landscape, which is why
+                    // portrait could never work). R2: ask the backend for
+                    // exactly the surface the capture shows - a rotation flag
+                    // when it can, a registered mode when it cannot.
+                    std::string how;
+                    if (od::QueryDualScreenState().ipadClonedWithPhysical) {
+                        Logf(ip, "head is cloned with a real screen - not changing its mode; "
+                                 "make it an extension from the tray menu\n");
+                        haveGpuDesktopFrame = false;
+                        continue;
                     }
-                    // Parsec, foreign size: encode what is captured but keep the
-                    // panel size, so the watchdog below can put it back.
-                    if (!buildPipeline(rebuildW, rebuildH, BuildReason::CaptureRebuild)) {
+                    if (backend->EnsureSurface(rawW, rawH, kFps, &how))
+                        Logf(ip, "head surface %ux%u (%s)\n", rawW, rawH, how.c_str());
+                    else
+                        Logf(ip, "head surface %ux%u not applied (%s) - encoding what is captured\n", rawW, rawH,
+                             how.c_str());
+                    const bool swappedHello = (rawW == height && rawH == width);
+                    if (swappedHello)
+                        Logf(ip, "head rotated on the Windows side - the panel is %ux%u now\n", rawW, rawH);
+                    width = rawW;
+                    height = rawH;
+                    curSurfaceW = rawW;
+                    curSurfaceH = rawH;
+                    if (!RetunePanel(width, height))
+                        Logf(ip, "another iPad holds the display - its picture may end up letterboxed until one of "
+                                 "you reconnects\n");
+                    // R3: prefer the prewarmed encoder; the full rebuild is the
+                    // fallback (and the only path that can re-register a mode).
+                    if (!rotatePipeline(rawW, rawH) && !buildPipeline(rawW, rawH, BuildReason::CaptureRebuild)) {
                         Logf(ip, "pipeline rebuild after resize failed, dropping the connection\n");
                         running = false;
                     } else {
                         width_ = dup.Width();
                         height_ = dup.Height();
+                        // R6: input mapping follows the new rect immediately.
                         input.SetMonitorRect(backend->CurrentRect());
+                        input.SetContentFraction(contentFx, contentFy);
                         continue; // capture a fresh frame on the new pipeline
                     }
                 }
@@ -1970,14 +2582,33 @@ std::thread reader([&] {
                         }
                     } else {
                         std::vector<uint8_t> encNv12;
-                        if (!PadNv12TopLeft(nv12, dup.Width(), dup.Height(),
-                                             encoder.Width(), encoder.Height(), encNv12)) {
+                        // C3: the last ladder rung encodes a downscaled raster;
+                        // scale first, then pad to the encoder's macroblock size.
+                        const uint8_t* srcPtr = nv12.data();
+                        uint32_t srcW = dup.Width(), srcH = dup.Height();
+                        std::vector<uint8_t> scaled;
+                        if (encodeScale.load() != 1) {
+                            if (!DownscaleNv12(nv12.data(), dup.Width(), dup.Height(), encodeScale.load(), scaled)) {
+                                const auto nowPad = std::chrono::steady_clock::now();
+                                if (lastPadFailLog == std::chrono::steady_clock::time_point{} ||
+                                    nowPad - lastPadFailLog > std::chrono::milliseconds(2000)) {
+                                    lastPadFailLog = nowPad;
+                                    Logf(ip, "nv12 downscale by %u failed (cap %ux%u)\n", encodeScale.load(),
+                                         dup.Width(), dup.Height());
+                                }
+                                continue;
+                            }
+                            srcPtr = scaled.data();
+                            srcW = static_cast<uint32_t>(dup.Width() / encodeScale.load());
+                            srcH = static_cast<uint32_t>(dup.Height() / encodeScale.load());
+                        }
+                        if (!PadNv12TopLeft(srcPtr, srcW, srcH, encoder.Width(), encoder.Height(), encNv12)) {
                             const auto nowPad = std::chrono::steady_clock::now();
                             if (lastPadFailLog == std::chrono::steady_clock::time_point{} ||
                                 nowPad - lastPadFailLog > std::chrono::milliseconds(2000)) {
                                 lastPadFailLog = nowPad;
-                                Logf(ip, "nv12 pad failed (cap %ux%u -> enc %ux%u)\n",
-                                     dup.Width(), dup.Height(), encoder.Width(), encoder.Height());
+                                Logf(ip, "nv12 pad failed (cap %ux%u -> enc %ux%u)\n", srcW, srcH, encoder.Width(),
+                                     encoder.Height());
                             }
                             continue;
                         }
@@ -2017,34 +2648,9 @@ std::thread reader([&] {
                 pendingCursorImg.clear();
             }
             bool sentSomething = false;
-            // Reply to receiver ping(s) before video so clock offset stays fresh.
-            {
-                std::vector<double> toPong;
-                {
-                    std::lock_guard<std::mutex> plock(pongMutex);
-                    toPong.swap(pendingPongTs);
-                }
-                for (double tEcho : toPong) {
-                    const std::string pong = MakePongMessage(tEcho, UnixEpochMs());
-                    if (!conn->SendFrame(reinterpret_cast<const uint8_t*>(pong.data()),
-                                         static_cast<uint32_t>(pong.size()))) {
-                        running = false;
-                        break;
-                    }
-                }
-            }
-            // Sender liveness ping every ~2s (PROTOCOL 8.2).
-            if (running) {
-                const auto nowPing = std::chrono::steady_clock::now();
-                if (nowPing - lastSenderPing >= std::chrono::milliseconds(kSenderPingMs)) {
-                    lastSenderPing = nowPing;
-                    const std::string ping = MakeSenderPingMessage();
-                    if (!conn->SendFrame(reinterpret_cast<const uint8_t*>(ping.data()),
-                                         static_cast<uint32_t>(ping.size()))) {
-                        running = false;
-                    }
-                }
-            }
+            // C8: pong replies and the sender ping moved to the liveness
+            // thread, so a rotation or a pause that holds pipelineMutex for
+            // seconds cannot starve the receiver's ~5s watchdog.
 
             // Dynamic: after a healthy stretch, step peak back toward the ceiling.
             // Never touches QualityVsSpeed (stays at the session preset value).
@@ -2067,37 +2673,90 @@ std::thread reader([&] {
                     }
                 }
             }
-            for (auto& f : encoded) {
-                // Backpressure: if the socket can't take data within the
-                // budget, drop the whole frame (never a partial write — that
-                // would desync the receiver's framing) and force a keyframe
-                // so the next frame we do send resyncs the decoder.
-                if (!conn->WaitWritable(kSendTimeoutMs)) {
-                    encoder.RequestKeyFrame();
-                    // A dropped frame leaves the receiver on the previous
-                    // image, and Desktop Duplication delivers nothing new once
-                    // the desktop goes static, so the correction would wait for
-                    // the keepalive — up to a second. Count the drop as a
-                    // pending frame: the limiter re-feeds the last captured image
-                    // in the next slot, no second timer needed (upstream does
-                    // the same with a dedicated 30ms replay timer, see #207).
-                    //
-                    // Only for the *first* drop of an episode. Re-arming on
-                    // every failed attempt would keep a frame pending for as long
-                    // as the link stays congested, burning an encode per
-                    // WaitWritable timeout on frames nobody can receive. One
-                    // prompt replay, then fall back to the keepalive until the
-                    // socket drains.
-                    if (!dropPending) {
-                        framePending = true; // re-send the current image in the next slot
-                        dropPending = true;
-                        // Once per episode, not per dropped frame: on a link
-                        // that stays congested this would otherwise be the
-                        // loudest line in the log.
-                        Logf(ip, "send backpressure, dropped a frame\n");
+
+            // C3: climb back one rung after a quiet stretch (AIMD: give quality
+            // up fast, take it back slowly).
+            if (ladderLevel > 0 && lastCongestion != std::chrono::steady_clock::time_point{}) {
+                const auto nowCalm = std::chrono::steady_clock::now();
+                if (nowCalm - lastCongestion >= std::chrono::milliseconds(kLadderRecoverMs) &&
+                    nowCalm - lastLadderChange >= std::chrono::milliseconds(kLadderRecoverMs)) {
+                    std::lock_guard<std::mutex> lock(pipelineMutex);
+                    const int next = ladderLevel - 1;
+                    if (applyLadderLevel(next)) {
+                        lastLadderChange = nowCalm;
+                        Logf(ip, "quality ladder: recovered to rung %d\n", next);
                     }
-                    lastBackpressure = std::chrono::steady_clock::now();
-                    if (sessionEncodeMode == EncodeMode::Dynamic) {
+                }
+            }
+
+            // C2: enqueue this slot's access units. The queue is capped, and a
+            // full queue drops its OLDEST entry - the newest picture is the one
+            // worth sending, and a keyframe is forced so the decoder resyncs.
+            for (auto& f : encoded) {
+                QueuedAu q;
+                q.annexB = std::move(f.annexB);
+                q.isKeyFrame = f.isKeyFrame;
+                q.capMs = capMs;
+                q.at = std::chrono::steady_clock::now();
+                sendQueue.push_back(std::move(q));
+                while (sendQueue.size() > kSendQueueCap) {
+                    sendQueue.pop_front();
+                    needKeyAfterDrop = true;
+                    if (!queueDropLogged) {
+                        queueDropLogged = true;
+                        Logf(ip, "send queue full, dropped the oldest AU\n");
+                    }
+                }
+            }
+            encoded.clear();
+
+            // C2: drain. A stale AU is dropped rather than queued behind a
+            // congested socket: latency must never accumulate.
+            while (!sendQueue.empty() && running) {
+                QueuedAu& front = sendQueue.front();
+                const auto nowQ = std::chrono::steady_clock::now();
+                if (!front.isKeyFrame && nowQ - front.at > std::chrono::milliseconds(kMaxAuAgeMs)) {
+                    sendQueue.pop_front();
+                    needKeyAfterDrop = true;
+                    continue;
+                }
+                if (!conn->WaitWritable(kSendTimeoutMs)) {
+                    // Congested: everything queued is already behind the
+                    // receiver, so drop all of it (never a partial write - that
+                    // would desync the receiver's framing) and force a keyframe
+                    // so the next frame we do send resyncs the decoder.
+                    sendQueue.clear();
+                    needKeyAfterDrop = true;
+                    // A dropped frame leaves the receiver on the previous image,
+                    // and Desktop Duplication delivers nothing new once the
+                    // desktop goes static, so the correction would wait for the
+                    // keepalive - up to a second. Count the drop as a pending
+                    // frame: the limiter re-feeds the last captured image in the
+                    // next slot (upstream does the same with a dedicated 30ms
+                    // replay timer, see #207). Only for the *first* drop of an
+                    // episode, or a congested link would burn an encode per
+                    // timeout on frames nobody can receive.
+                    if (!dropPending) {
+                        framePending = true;
+                        dropPending = true;
+                        Logf(ip, "send backpressure, dropped the queue\n");
+                    }
+                    lastBackpressure = nowQ;
+                    lastCongestion = nowQ;
+                    // C3: congestion gives up one rung: bitrate, then frame
+                    // rate, then raster.
+                    if (ladderLevel < kLadderMaxLevel &&
+                        nowQ - lastLadderChange >= std::chrono::milliseconds(1000)) {
+                        std::lock_guard<std::mutex> lock(pipelineMutex);
+                        const int next = ladderLevel + 1;
+                        if (applyLadderLevel(next)) {
+                            lastLadderChange = nowQ;
+                            Logf(ip, "quality ladder: rung %d (congestion)\n", next);
+                            if (!usbSession && ladderLevel >= 2)
+                                Logf(ip, "Wi-Fi is struggling - a USB cable for this iPad would give a steadier "
+                                         "picture\n");
+                        }
+                    } else if (sessionEncodeMode == EncodeMode::Dynamic) {
                         if (StepDynamicPeak(sessionEncode, /*congested=*/true)) {
                             if (encoder.UpdateBitrate(sessionEncode.peakBitrateBps,
                                                       sessionEncode.meanBitrateBps)) {
@@ -2115,18 +2774,24 @@ std::thread reader([&] {
                     break;
                 }
                 const int64_t sndMs = UnixEpochMs();
-                std::vector<uint8_t> wire = PrefixAnnexBWithTiming(f.annexB, capMs, sndMs);
+                std::vector<uint8_t> wire = PrefixAnnexBWithTiming(front.annexB, front.capMs, sndMs);
                 if (!conn->SendFrame(wire.data(), static_cast<uint32_t>(wire.size()))) {
-                    // A real send error (blocking send, so not a timeout):
-                    // the connection is gone. Drop it and let the outer loop
+                    // A real send error (blocking send, so not a timeout): the
+                    // connection is gone. Drop it and let the outer loop
                     // reconnect + resync with a fresh hello and keyframe.
                     running = false;
                     break;
                 }
                 sentSomething = true;
                 dropPending = false;
-                if (f.isKeyFrame)
-                    Logf(ip, "sent keyframe, %zu bytes\n", f.annexB.size());
+                if (front.isKeyFrame)
+                    Logf(ip, "sent keyframe, %zu bytes\n", front.annexB.size());
+                sendQueue.pop_front();
+            }
+            if (needKeyAfterDrop) {
+                encoder.RequestKeyFrame();
+                needKeyAfterDrop = false;
+                queueDropLogged = false;
             }
             if (sentSomething) {
                 ++cadenceSends;
@@ -2134,6 +2799,9 @@ std::thread reader([&] {
             }
         }
 
+        netStop = true;
+        if (netThread.joinable())
+            netThread.join();
         cursorStop = true;
         cursorThread.join();
         if (usbWatch.joinable()) {

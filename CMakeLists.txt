@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(opendisplay-win CXX)
+project(opendisplay-win VERSION 1.0.0 LANGUAGES CXX)
 
 if(NOT WIN32)
   message(FATAL_ERROR "opendisplay-win only builds on Windows (Media Foundation, DXGI, Win32).")
@@ -21,6 +21,7 @@ add_executable(opendisplay-win
   src/net/CursorMessages.cpp
   src/net/CursorUdp.cpp
   src/net/Mdns.cpp
+  src/net/Ble.cpp
   src/encode/AnnexB.cpp
   src/encode/H264Encoder.cpp
   src/display/DesktopDuplication.cpp
@@ -29,12 +30,14 @@ add_executable(opendisplay-win
   src/display/VirtualDisplay.cpp
   src/display/ExistingMonitor.cpp
   src/display/MttVddSettings.cpp
+  src/display/DualScreen.cpp
   src/input/InputInjector.cpp
   src/app/Log.cpp
   src/app/SenderApp.cpp
   src/app/PauseSignals.cpp
   src/app/Config.cpp
   src/app/TrayApp.cpp
+  src/app/WindowLayout.cpp
   src/app/resources.rc
 )
 
@@ -63,6 +66,9 @@ target_link_libraries(opendisplay-win PRIVATE
   d2d1
   dwrite
   wtsapi32
+  advapi32
+  windowsapp
+  BluetoothApis
 )
 
 target_compile_definitions(opendisplay-win PRIVATE

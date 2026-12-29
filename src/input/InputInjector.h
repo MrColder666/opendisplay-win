@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <mutex>
 #include <unordered_map>
 
 #include "net/Protocol.h"
@@ -31,7 +32,14 @@ public:
     // Rect of the virtual monitor within the Windows virtual desktop
     // (MTT ExistingMonitor rect). Must be set before touches arrive;
     // update again on rotation (new hello -> new rect).
-    void SetMonitorRect(const RECT& rect) { monitorRect_ = rect; }
+    // Thread-safe: since R5 the rotation is applied by the capture loop while
+    // the reader thread is injecting touches, so this is written from another
+    // thread than the one that reads it.
+    void SetMonitorRect(const RECT& rect)
+    {
+        std::lock_guard<std::mutex> lock(rectMutex_);
+        monitorRect_ = rect;
+    }
 
     // Share of the encoded frame the desktop fills (capture / encode size, 1 =
     // whole frame). Below 1 when the encoder pads to whole macroblocks: the
@@ -41,6 +49,13 @@ public:
         contentFx_ = fx;
         contentFy_ = fy;
     }
+
+    // R6: set when the encoded raster is the captured desktop *transposed*
+    // (the picture is turned in the encoder instead of on the head - only a
+    // driver that refuses the rotation flag ever needs this). Touch/pen
+    // coordinates then arrive in the transposed frame and are turned back
+    // before they are mapped to the monitor rect.
+    void SetContentTransposed(bool transposed) { contentTransposed_ = transposed; }
 
     void HandleTouch(const TouchMsg& touch);
     void HandleScroll(const ScrollMsg& scroll);
@@ -68,8 +83,10 @@ private:
     void ReleaseAllTouches();
 
     RECT monitorRect_{};
+    mutable std::mutex rectMutex_;
     std::atomic<double> contentFx_{1.0};
     std::atomic<double> contentFy_{1.0};
+    std::atomic<bool> contentTransposed_{false};
 
     HSYNTHETICPOINTERDEVICE touchDevice_ = nullptr;
     bool touchDeviceFailed_ = false;

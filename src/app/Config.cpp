@@ -218,6 +218,13 @@ Config Config::Load()
     ReadBool(json, "ignoreDecodeBudget", cfg.ignoreDecodeBudget);
     ReadBool(json, "separateUsbWifiPicture", cfg.separateUsbWifiPicture);
     {
+        const std::string v = ReadString(json, "ipadSide");
+        cfg.ipadSide = (v == "left" || v == "right") ? v : "off";
+    }
+    ReadBool(json, "restoreWindows", cfg.restoreWindows);
+    ReadBool(json, "hideTaskbarOnIpad", cfg.hideTaskbarOnIpad);
+    ReadBool(json, "bleDiscovery", cfg.bleDiscovery);
+    {
         const std::string v = ReadString(json, "displayBackend");
         cfg.displayBackend = (v == "mtt" || v == "parsec") ? v : "auto";
     }
@@ -306,7 +313,12 @@ void Config::Save() const
          << "  \"usbEncodeMode\": \"" << NormalizeMode(out.usbEncodeMode) << "\",\n"
          << "  \"usbEncodePreset\": \"" << NormalizePreset(out.usbEncodePreset) << "\",\n"
          << "  \"wifiEncodeMode\": \"" << NormalizeMode(out.wifiEncodeMode) << "\",\n"
-         << "  \"wifiEncodePreset\": \"" << NormalizePreset(out.wifiEncodePreset) << "\"\n"
+         << "  \"wifiEncodePreset\": \"" << NormalizePreset(out.wifiEncodePreset) << "\",\n"
+         << "  \"ipadSide\": \""
+         << ((out.ipadSide == "left" || out.ipadSide == "right") ? out.ipadSide : "off") << "\",\n"
+         << "  \"restoreWindows\": " << (out.restoreWindows ? "true" : "false") << ",\n"
+         << "  \"hideTaskbarOnIpad\": " << (out.hideTaskbarOnIpad ? "true" : "false") << ",\n"
+         << "  \"bleDiscovery\": " << (out.bleDiscovery ? "true" : "false") << "\n"
          << "}\n";
     file.close();
     // A Load in another thread holds the file open without delete sharing:
