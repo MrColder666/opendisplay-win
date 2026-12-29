@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(opendisplay-win VERSION 1.0.1 LANGUAGES CXX)
+project(opendisplay-win VERSION 1.0.3 LANGUAGES CXX)
 
 if(NOT WIN32)
   message(FATAL_ERROR "opendisplay-win only builds on Windows (Media Foundation, DXGI, Win32).")

@@ -1032,6 +1032,7 @@ void SenderApp::RunLoop(std::string ip, uint16_t port)
     bool pipelineFailedOnce = false; // C7: preflight the encoder before the next attempt
     // USB matching (see PickUsbForEntry): the id this entry's iPad presents.
     std::string knownId = EntryId();
+    std::string knownMdnsHost; // Bonjour target (e.g. iPad.local) for IPv6 link-local fallback
     bool forceWifiOnce = false;           // last USB pick was the wrong iPad
     std::string rejectedSerial;           // ... and is skipped for a minute
     std::chrono::steady_clock::time_point rejectedSerialUntil{};
@@ -1139,16 +1140,31 @@ while (!stopRequested_) {
                 continue;
             }
             Logf(ip, "connecting to %s:%u ...\n", ip.c_str(), port);
-            conn = Connection::Connect(ip, port);
+            if (!knownMdnsHost.empty() && knownMdnsHost != ip)
+                conn = Connection::ConnectHosts({ip, knownMdnsHost}, port);
+            else
+                conn = Connection::Connect(ip, port);
+            if (conn && !IsUsbLikeHost(ip)) {
+                const std::string peer = conn->PeerHost();
+                if (peer.find(':') != std::string::npos && peer != ip)
+                    Logf(ip, "IPv4 unreachable or slow - connected via IPv6 %s (bypasses IPv4 VPN routing)\n",
+                         peer.c_str());
+            }
         }
         if (!conn) {
             // S2: the iPad may simply have a new DHCP address. Re-resolve it by
             // its Bonjour id before backing off, and remember the new address so
             // the tray shows what is actually being used.
-            if (!knownId.empty() && !IsUsbLikeHost(ip)) {
+            if (!IsUsbLikeHost(ip)) {
                 const std::string beforeMdns = ip;
                 for (const MdnsReceiver& r : BrowseReceivers(600)) {
-                    if (r.id != knownId || r.address.empty() || r.address == ip)
+                    const bool idMatch = !knownId.empty() && r.id == knownId;
+                    const bool addrMatch = !r.address.empty() && r.address == ip;
+                    if (!idMatch && !addrMatch)
+                        continue;
+                    if (!r.host.empty())
+                        knownMdnsHost = r.host; // IPv6 fallback candidate on the next dial
+                    if (r.address.empty() || r.address == ip)
                         continue;
                     Logf(ip, "iPad %s is at %s now (was %s) - following it\n", knownId.c_str(), r.address.c_str(),
                          ip.c_str());
@@ -1205,6 +1221,8 @@ while (!stopRequested_) {
             continue;
         }
         dialFailures = 0;
+        const std::string peerHost = conn->PeerHost();
+        const std::string cursorHost = (!peerHost.empty() && !usbSession) ? peerHost : ip;
         ActiveConn activeConn(this, &*conn);
         SetTransport(usbSession ? Transport::Usb : Transport::Wifi);
         if (usbSession) {
@@ -1459,6 +1477,7 @@ while (!stopRequested_) {
         };
         std::mutex pendingMutex;
         PendingSurface pendingSurface;
+        bool rotationCloneSkipLogged = false;
         std::chrono::steady_clock::time_point rotateCooldownUntil{};
         // After a rotation the head needs a moment before DXGI reports the new
         // surface; the size watchdog stays out of the way until then.
@@ -1516,7 +1535,7 @@ std::thread reader([&] {
                             std::lock_guard<std::mutex> clock(cursorNetMutex);
                             if (port > 0 && port <= 65535 && !(usbSession || IsUsbLikeHost(ip))) {
                                 if (!cursorUdp.Ready()) {
-                                    if (cursorUdp.Open(ip, static_cast<uint16_t>(port))) {
+                                    if (cursorUdp.Open(cursorHost, static_cast<uint16_t>(port))) {
                                         cursorUdpConfirmed = false;
                                         cursorUdpGaveUp = false;
                                         cursorUdpOpened = std::chrono::steady_clock::now();
@@ -1669,10 +1688,10 @@ std::thread reader([&] {
         std::string cursorProbe;
         if (hello.cursorPort > 0 && hello.cursorPort <= 65535 && !(usbSession || IsUsbLikeHost(ip))) {
             std::lock_guard<std::mutex> lock(cursorNetMutex);
-            if (cursorUdp.Open(ip, static_cast<uint16_t>(hello.cursorPort))) {
+            if (cursorUdp.Open(cursorHost, static_cast<uint16_t>(hello.cursorPort))) {
                 cursorUdpOpened = std::chrono::steady_clock::now();
                 Logf(ip, "cursor UDP channel opened on %s:%d (mirroring TCP until cursorAck)\n",
-                     ip.c_str(), hello.cursorPort);
+                     cursorHost.c_str(), hello.cursorPort);
                 // Probe immediately so cursorAck does not need a mouse move
                 // (PROTOCOL 6.3; Mac sender probes on UDP .ready).
                 ++cursorSeq; // cursorNetMutex held
@@ -2051,6 +2070,18 @@ std::thread reader([&] {
                 if (!paused && want.valid && nowRot - want.at >= std::chrono::milliseconds(kRotateSettleMs) &&
                     nowRot >= rotateCooldownUntil) {
                     std::lock_guard<std::mutex> lock(pipelineMutex);
+                    // Check cloning BEFORE consuming the pending request: while
+                    // cloned we cannot touch the head's mode, so the request
+                    // must stay pending and apply itself once un-cloned.
+                    if (od::QueryDualScreenState().ipadClonedWithPhysical) {
+                        if (!rotationCloneSkipLogged) {
+                            rotationCloneSkipLogged = true;
+                            Logf(ip, "rotation pending: the iPad screen is cloned with your real screen - "
+                                     "it will apply automatically once extended\n");
+                        }
+                        continue;
+                    }
+                    rotationCloneSkipLogged = false;
                     {
                         std::lock_guard<std::mutex> plock(pendingMutex);
                         if (!pendingSurface.valid || pendingSurface.w != want.w || pendingSurface.h != want.h)
@@ -2059,14 +2090,6 @@ std::thread reader([&] {
                     }
                     const uint32_t fromW = curSurfaceW.load(), fromH = curSurfaceH.load();
                     Logf(ip, "rotation: %ux%u -> %ux%u\n", fromW, fromH, want.w, want.h);
-                    // A head cloned with a real screen shares one desktop
-                    // surface: applying the iPad's size to it would resize and
-                    // rotate the user's own monitor. Refuse and say why.
-                    if (od::QueryDualScreenState().ipadClonedWithPhysical) {
-                        Logf(ip, "rotation skipped: the iPad screen is cloned with your real screen - "
-                                 "use the tray menu (iPad screen) to make it an extension first\n");
-                        continue;
-                    }
                     // Turning the iPad changes the size under the claim. Alone
                     // that is fine; with another iPad attached the two would
                     // fight over the one mode the driver has, so say so and

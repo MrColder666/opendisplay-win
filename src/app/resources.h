@@ -1,5 +1,6 @@
 #pragma once
 
+#define IDI_APP_ICON                1
 #define IDD_SETTINGS                101
 
 #define IDC_DEVICES                 1001

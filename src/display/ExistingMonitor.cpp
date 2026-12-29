@@ -289,9 +289,81 @@ bool EnsureMonitorModeOriented(const std::wstring& deviceName, uint32_t width, u
     }
 
     NoteSelfDisplayChange();
-    const LONG r = ChangeDisplaySettingsExW(deviceName.c_str(), &dm, nullptr, CDS_UPDATEREGISTRY, nullptr);
+    LONG r = ChangeDisplaySettingsExW(deviceName.c_str(), &dm, nullptr, 0, nullptr);
+    if (r != DISP_CHANGE_SUCCESSFUL)
+        r = ChangeDisplaySettingsExW(deviceName.c_str(), &dm, nullptr, CDS_UPDATEREGISTRY, nullptr);
     NoteSelfDisplayChange();
     return r == DISP_CHANGE_SUCCESSFUL;
+}
+
+// Drivers like MTT register portrait sizes as native modes whose DEVMODE
+// orientation field is DMDO_DEFAULT (not DMDO_90). Switching to them must copy
+// the enumerated DEVMODE as-is instead of forcing a rotation flag, and a
+// dynamic apply (flags=0) is accepted where CDS_UPDATEREGISTRY is refused.
+bool EnsureMonitorNativeMode(const std::wstring& deviceName, uint32_t width, uint32_t height, uint32_t fps)
+{
+    if (deviceName.empty() || width == 0 || height == 0)
+        return false;
+
+    DEVMODEW exact{};
+    bool haveExact = false;
+    DEVMODEW anyHz{};
+    bool haveAnyHz = false;
+    for (DWORD i = 0; ; ++i) {
+        DEVMODEW cand{};
+        cand.dmSize = sizeof(cand);
+        if (!EnumDisplaySettingsExW(deviceName.c_str(), i, &cand, 0))
+            break;
+        if (cand.dmPelsWidth != width || cand.dmPelsHeight != height)
+            continue;
+        if (!haveAnyHz) {
+            anyHz = cand;
+            haveAnyHz = true;
+        }
+        if (fps == 0 || cand.dmDisplayFrequency == fps) {
+            exact = cand;
+            haveExact = true;
+            break;
+        }
+    }
+
+    DEVMODEW dm = haveExact ? exact : anyHz;
+    if (haveExact || haveAnyHz) {
+        dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY | DM_BITSPERPEL;
+        NoteSelfDisplayChange();
+        LONG r = ChangeDisplaySettingsExW(deviceName.c_str(), &dm, nullptr, 0, nullptr);
+        if (r != DISP_CHANGE_SUCCESSFUL)
+            r = ChangeDisplaySettingsExW(deviceName.c_str(), &dm, nullptr, CDS_UPDATEREGISTRY, nullptr);
+        NoteSelfDisplayChange();
+        if (r == DISP_CHANGE_SUCCESSFUL) {
+            uint32_t vW = 0, vH = 0;
+            DWORD vOrient = DMDO_DEFAULT;
+            if (QueryMonitorSurface(deviceName, vW, vH, vOrient) && vW == width && vH == height)
+                return true;
+        }
+    }
+
+    // Last resort without orientation flag: some drivers accept the raster
+    // pair but reject any dmDisplayOrientation value.
+    dm = DEVMODEW{};
+    dm.dmSize = sizeof(dm);
+    if (!EnumDisplaySettingsW(deviceName.c_str(), ENUM_CURRENT_SETTINGS, &dm))
+        return false;
+    dm.dmPelsWidth = width;
+    dm.dmPelsHeight = height;
+    dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
+    if (fps != 0) {
+        dm.dmDisplayFrequency = fps;
+        dm.dmFields |= DM_DISPLAYFREQUENCY;
+    }
+    NoteSelfDisplayChange();
+    const LONG r = ChangeDisplaySettingsExW(deviceName.c_str(), &dm, nullptr, 0, nullptr);
+    NoteSelfDisplayChange();
+    if (r != DISP_CHANGE_SUCCESSFUL)
+        return false;
+    uint32_t vW = 0, vH = 0;
+    DWORD vOrient = DMDO_DEFAULT;
+    return QueryMonitorSurface(deviceName, vW, vH, vOrient) && vW == width && vH == height;
 }
 
 bool EnsureMonitorSurface(const std::wstring& deviceName, uint32_t surfaceW, uint32_t surfaceH, uint32_t fps,
@@ -315,6 +387,14 @@ bool EnsureMonitorSurface(const std::wstring& deviceName, uint32_t surfaceW, uin
         if (fps != 0)
             (void)EnsureMonitorRefresh(deviceName, fps);
         say("already current");
+        return true;
+    }
+
+    // 1.5) Native enumerated mode for the exact raster (e.g. MTT 1632x2352
+    //      whose DEVMODE orientation is DMDO_DEFAULT). Preferred over rotation
+    //      flags on drivers that register portrait natively.
+    if (EnsureMonitorNativeMode(deviceName, surfaceW, surfaceH, fps)) {
+        say("native mode");
         return true;
     }
 

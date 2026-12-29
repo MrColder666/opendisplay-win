@@ -387,11 +387,26 @@ bool ApplyDualScreenLayout(IpadSide side, std::string* detail, bool keepCurrentM
         if (sp.isPhysical)
             ++physicalBefore;
 
+    // Never inherit mode/rotation from a cloned head: it shares the physical
+    // primary's source mode, and copying it would push the main screen's
+    // resolution onto the iPad (or resize the clone). Use the iPad's own
+    // native/preferred mode and the sender's orientation instead.
+    const bool clonedHead = QueryDualScreenState().ipadClonedWithPhysical;
+    bool curIsPortrait = false;
+    if (haveActiveHead && !clonedHead && activeHeadIdx < active.paths.size()) {
+        const DISPLAYCONFIG_PATH_INFO& cur = active.paths[activeHeadIdx];
+        if (cur.sourceInfo.modeInfoIdx != kInvalidIdx && cur.sourceInfo.modeInfoIdx < active.modes.size()) {
+            const DISPLAYCONFIG_MODE_INFO& m = active.modes[cur.sourceInfo.modeInfoIdx];
+            if (m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
+                curIsPortrait = m.sourceMode.height > m.sourceMode.width;
+        }
+    }
+
     DISPLAYCONFIG_ROTATION headRotation = DISPLAYCONFIG_ROTATION_IDENTITY;
     UINT32 srcW = 0, srcH = 0;
     DISPLAYCONFIG_TARGET_MODE headMode{};
     bool haveMode = false;
-    if (keepCurrentMode && haveActiveHead) {
+    if (haveActiveHead && !clonedHead && (keepCurrentMode || curIsPortrait)) {
         const DISPLAYCONFIG_PATH_INFO& cur = active.paths[activeHeadIdx];
         headRotation = cur.targetInfo.rotation;
         if (cur.targetInfo.modeInfoIdx != kInvalidIdx && cur.targetInfo.modeInfoIdx < active.modes.size()) {
@@ -503,6 +518,15 @@ bool ApplyDualScreenLayout(IpadSide side, std::string* detail, bool keepCurrentM
     hp.sourceInfo.modeInfoIdx = pushMode(sm);
     outPaths.push_back(hp);
 
+    // Primary resolution guard: snapshot the primary GDI mode right before
+    // applying, and if Windows ever changes it as a side effect of rearranging
+    // the virtual head, restore it immediately.
+    const std::wstring primaryGdi = GdiNameFor(primary);
+    DEVMODEW primaryBefore{};
+    primaryBefore.dmSize = sizeof(primaryBefore);
+    const bool havePrimaryDm =
+        !primaryGdi.empty() && EnumDisplaySettingsExW(primaryGdi.c_str(), ENUM_CURRENT_SETTINGS, &primaryBefore, 0);
+
     const LONG rc = SetDisplayConfig(static_cast<UINT32>(outPaths.size()), outPaths.data(),
                                      static_cast<UINT32>(outModes.size()), outModes.data(),
                                      SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES);
@@ -512,7 +536,23 @@ bool ApplyDualScreenLayout(IpadSide side, std::string* detail, bool keepCurrentM
         say(buf);
         return false;
     }
-    say("iPad head placed as an extension");
+
+    std::string extra;
+    if (havePrimaryDm) {
+        DEVMODEW after{};
+        after.dmSize = sizeof(after);
+        if (EnumDisplaySettingsExW(primaryGdi.c_str(), ENUM_CURRENT_SETTINGS, &after, 0) &&
+            (after.dmPelsWidth != primaryBefore.dmPelsWidth || after.dmPelsHeight != primaryBefore.dmPelsHeight ||
+             after.dmDisplayFrequency != primaryBefore.dmDisplayFrequency ||
+             after.dmDisplayOrientation != primaryBefore.dmDisplayOrientation)) {
+            DEVMODEW restore = primaryBefore;
+            restore.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY | DM_DISPLAYORIENTATION |
+                               DM_BITSPERPEL | DM_POSITION;
+            (void)ChangeDisplaySettingsExW(primaryGdi.c_str(), &restore, nullptr, 0, nullptr);
+            extra = "; primary resolution was touched and has been restored";
+        }
+    }
+    say("iPad head placed as an extension" + extra);
     return true;
 }
 

@@ -187,9 +187,12 @@ panel next to a portrait iPad:
   of the main screen, top aligned, with a desktop source of its own. The main
   screen is never resized and no physical output is ever switched off; the
   previous topology is saved first and can be put back with
-  `--restore-topology`. The choice is remembered in `ipadSide` and re-applied
-  after a reconnect, after a display change, and when the head comes back
-  cloned or on the wrong side.
+  `--restore-topology`. The choice is remembered in `ipadSide` (default
+  `"right"`, so new setups extend instead of cloning) and re-applied after a
+  reconnect, after a display change, and when the head comes back cloned or on
+  the wrong side. Mode inheritance never copies a cloned head's shared primary
+  source, and every layout apply verifies the primary's resolution and
+  restores it immediately if Windows ever changed it.
 * **Leave the desktop as it is** stops the sender from arranging anything.
 * **Hide the taskbar on the iPad screen** (on by default) auto-hides the
   taskbar strip on the head, which costs a portrait screen a lot of height.

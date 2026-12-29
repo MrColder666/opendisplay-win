@@ -219,7 +219,7 @@ Config Config::Load()
     ReadBool(json, "separateUsbWifiPicture", cfg.separateUsbWifiPicture);
     {
         const std::string v = ReadString(json, "ipadSide");
-        cfg.ipadSide = (v == "left" || v == "right") ? v : "off";
+        cfg.ipadSide = (v == "left" || v == "right" || v == "off") ? v : "right";
     }
     ReadBool(json, "restoreWindows", cfg.restoreWindows);
     ReadBool(json, "hideTaskbarOnIpad", cfg.hideTaskbarOnIpad);

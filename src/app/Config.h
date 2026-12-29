@@ -69,9 +69,10 @@ struct Config {
     std::string wifiEncodePreset = "speed";
 
     // Dual-screen layout for the "PC main screen + portrait iPad" setup:
-    // "off" leaves the desktop topology alone, "left"/"right" places the
-    // virtual head as a real extension on that side of the primary screen.
-    std::string ipadSide = "off";
+    // default is "right" (a real extension on the primary's right edge, never
+    // cloned, so mirroring never touches the primary's resolution). Explicit
+    // "off" in config.json still leaves topology alone, and "left" extends left.
+    std::string ipadSide = "right";
 
     // Put windows that were on the iPad head back after a reconnect.
     bool restoreWindows = true;

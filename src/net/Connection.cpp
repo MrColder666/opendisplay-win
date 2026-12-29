@@ -64,36 +64,138 @@ Connection& Connection::operator=(Connection&& other) noexcept
 
 std::optional<Connection> Connection::Connect(const std::string& ip, uint16_t port)
 {
+    return ConnectHosts({ip}, port);
+}
+
+std::optional<Connection> Connection::ConnectHosts(const std::vector<std::string>& hosts, uint16_t port)
+{
+    struct Candidate {
+        sockaddr_storage addr{};
+        int len = 0;
+    };
+    std::vector<Candidate> candidates;
+    std::vector<std::string> keys;
+
     addrinfo hints{};
-    hints.ai_family = AF_INET;
+    hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
     hints.ai_protocol = IPPROTO_TCP;
 
-    addrinfo* result = nullptr;
-    if (getaddrinfo(ip.c_str(), std::to_string(port).c_str(), &hints, &result) != 0)
+    for (const std::string& host : hosts) {
+        if (host.empty())
+            continue;
+        addrinfo* result = nullptr;
+        if (getaddrinfo(host.c_str(), std::to_string(port).c_str(), &hints, &result) != 0 || result == nullptr)
+            continue;
+        for (addrinfo* p = result; p != nullptr; p = p->ai_next) {
+            char num[128] = {};
+            if (getnameinfo(p->ai_addr, static_cast<socklen_t>(p->ai_addrlen), num, sizeof(num), nullptr, 0,
+                            NI_NUMERICHOST) != 0)
+                continue;
+            bool dup = false;
+            for (const std::string& k : keys)
+                if (k == num) {
+                    dup = true;
+                    break;
+                }
+            if (dup || p->ai_addrlen > static_cast<int>(sizeof(sockaddr_storage)))
+                continue;
+            Candidate c;
+            std::memcpy(&c.addr, p->ai_addr, p->ai_addrlen);
+            c.len = static_cast<int>(p->ai_addrlen);
+            keys.push_back(num);
+            candidates.push_back(c);
+        }
+        freeaddrinfo(result);
+    }
+
+    if (candidates.empty())
         return std::nullopt;
 
-    SOCKET s = INVALID_SOCKET;
-    for (addrinfo* p = result; p != nullptr; p = p->ai_next) {
-        s = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
+    std::vector<SOCKET> sockets(candidates.size(), INVALID_SOCKET);
+    std::vector<WSAPOLLFD> pfds(candidates.size());
+    SOCKET winner = INVALID_SOCKET;
+    const ULONGLONG deadline = GetTickCount64() + static_cast<ULONGLONG>(kConnectTimeoutMs);
+
+    for (size_t i = 0; i < candidates.size(); ++i) {
+        SOCKET s = socket(AF_INET6 == candidates[i].addr.ss_family ? AF_INET6 : AF_INET, SOCK_STREAM, IPPROTO_TCP);
         if (s == INVALID_SOCKET)
             continue;
+        u_long nonBlocking = 1;
+        ioctlsocket(s, FIONBIO, &nonBlocking);
+        const int r = ::connect(s, reinterpret_cast<sockaddr*>(&candidates[i].addr), candidates[i].len);
+        if (r == 0 || (r != 0 && WSAGetLastError() == WSAEWOULDBLOCK)) {
+            sockets[i] = s;
+            pfds[i].fd = s;
+            pfds[i].events = POLLWRNORM;
+            pfds[i].revents = 0;
+        } else {
+            closesocket(s);
+        }
+    }
 
-        if (ConnectWithTimeout(s, p->ai_addr, static_cast<int>(p->ai_addrlen), kConnectTimeoutMs))
+    while (winner == INVALID_SOCKET && GetTickCount64() < deadline) {
+        int count = 0;
+        for (size_t i = 0; i < sockets.size(); ++i)
+            if (sockets[i] != INVALID_SOCKET)
+                ++count;
+        if (count == 0)
             break;
 
-        closesocket(s);
-        s = INVALID_SOCKET;
-    }
-    freeaddrinfo(result);
+        const ULONGLONG now = GetTickCount64();
+        const int remain = now < deadline ? static_cast<int>(deadline - now) : 0;
+        const int rc = WSAPoll(pfds.data(), static_cast<ULONG>(pfds.size()), remain);
+        if (rc < 0 && WSAGetLastError() != WSAEINTR)
+            break;
 
-    if (s == INVALID_SOCKET)
+        for (size_t i = 0; i < sockets.size(); ++i) {
+            if (sockets[i] == INVALID_SOCKET || (pfds[i].revents & (POLLWRNORM | POLLERR | POLLHUP)) == 0)
+                continue;
+            int soErr = 0;
+            int len = sizeof(soErr);
+            if (getsockopt(sockets[i], SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&soErr), &len) == 0 && soErr == 0) {
+                winner = sockets[i];
+                sockets[i] = INVALID_SOCKET;
+                break;
+            }
+            // This candidate failed; stop polling it (others may still win).
+            pfds[i].fd = INVALID_SOCKET;
+            pfds[i].revents = 0;
+            closesocket(sockets[i]);
+            sockets[i] = INVALID_SOCKET;
+        }
+        if (rc == 0)
+            break; // poll timed out
+    }
+
+    for (SOCKET s : sockets)
+        if (s != INVALID_SOCKET)
+            closesocket(s);
+
+    if (winner == INVALID_SOCKET)
         return std::nullopt;
 
+    u_long blocking = 0;
+    ioctlsocket(winner, FIONBIO, &blocking);
     BOOL noDelay = TRUE;
-    setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&noDelay), sizeof(noDelay));
+    setsockopt(winner, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&noDelay), sizeof(noDelay));
 
-    return Connection(s);
+    return Connection(winner);
+}
+
+std::string Connection::PeerHost() const
+{
+    if (socket_ == INVALID_SOCKET)
+        return {};
+    sockaddr_storage ss{};
+    int len = sizeof(ss);
+    if (getpeername(socket_, reinterpret_cast<sockaddr*>(&ss), &len) != 0)
+        return {};
+    char num[128] = {};
+    if (getnameinfo(reinterpret_cast<sockaddr*>(&ss), static_cast<socklen_t>(len), num, sizeof(num), nullptr, 0,
+                    NI_NUMERICHOST) != 0)
+        return {};
+    return std::string(num);
 }
 
 std::optional<Connection> Connection::FromSocket(SOCKET s)

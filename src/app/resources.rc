@@ -6,6 +6,9 @@
 // the dialog.
 #pragma code_page(65001)
 
+// Application icon (multi-resolution app.ico): Explorer, Alt-Tab and Start Menu.
+IDI_APP_ICON ICON "../../assets/app.ico"
+
 // Tabbed Settings: General (narrow Nearby | Add/Remove | Your iPads) + Advanced.
 // SysTabControl32 fills the content area above OK/Cancel; TrayApp.cpp uses
 // TCM_ADJUSTRECT and positions page controls inside the display rect.
@@ -74,8 +77,8 @@ END
 
 // Version resource so Explorer's Properties page and the GUI report the version.
 1 VERSIONINFO
-FILEVERSION     1,0,1,0
-PRODUCTVERSION  1,0,1,0
+FILEVERSION     1,0,3,0
+PRODUCTVERSION  1,0,3,0
 FILEFLAGSMASK   VS_FFI_FILEFLAGSMASK
 FILEFLAGS       0
 FILEOS          VOS_NT_WINDOWS32
@@ -88,9 +91,9 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "opendisplay-win contributors"
             VALUE "FileDescription", "OpenDisplay Windows sender (dual-screen layout, rotation and link improvements, optional BLE fallback)"
-            VALUE "FileVersion", "1.0.1.0"
+            VALUE "FileVersion", "1.0.3.0"
             VALUE "ProductName", "opendisplay-win"
-            VALUE "ProductVersion", "1.0.1.0"
+            VALUE "ProductVersion", "1.0.3.0"
             VALUE "OriginalFilename", "opendisplay-win.exe"
         END
     END

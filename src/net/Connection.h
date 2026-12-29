@@ -29,6 +29,15 @@ public:
     // Connects to ip:port, sets TCP_NODELAY. Returns nullopt on failure.
     static std::optional<Connection> Connect(const std::string& ip, uint16_t port);
 
+    // Dials all resolved candidates of `hosts` (IPv4 and IPv6) in parallel and
+    // keeps whichever finishes its handshake first. When a VPN on the iPad
+    // black-holes IPv4 TCP replies, a link-local IPv6 candidate from the
+    // iPad's mDNS hostname (host.local) often still reaches it on layer 2.
+    static std::optional<Connection> ConnectHosts(const std::vector<std::string>& hosts, uint16_t port);
+
+    // Numeric peer address (with %scope for IPv6 link-local), or "" on error.
+    std::string PeerHost() const;
+
     // Takes ownership of an already-connected socket (usbmux tunnel).
     static std::optional<Connection> FromSocket(SOCKET s);
 

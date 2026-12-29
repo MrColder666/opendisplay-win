@@ -1,5 +1,30 @@
 # Changelog
 
+## [v1.0.3] - 2026-12-29
+
+### 新增
+
+- VPN / IPv4 阻断容错：新增 `Connection::ConnectHosts` 并发双栈连接（IPv4 与 mDNS 主机名解析出的 IPv6 链路本地 `fe80::` 同时发起握手，先到先得），UDP 光标通道跟随 TCP 实际连上的对端地址与地址族。当 iPad 开启全局 VPN 吞掉 IPv4 TCP 回程包时，发送端自动尝试经 IPv6 链路直连。
+- 默认扩展模式：新配置（或未写 `ipadSide` 的旧配置）默认 `ipadSide="right"`，副屏默认放在主屏右侧作为独立扩展屏，不再默认克隆主屏。`ApplyDualScreenLayout` 禁止从克隆路径继承主屏共享源分辨率，并新增主屏分辨率守护——每次改双屏排版前后校验主屏宽高/刷新率/方向，若被系统改动立即还原。`--dual-screen left|right` 会把所选布局写入 `config.json` 的 `ipadSide`，让托盘自动排版在重连后继续保持扩展而不退回克隆；副屏已处于竖屏扩展时重复执行不再拉回横屏。
+
+### 修复
+
+- 修复旋转在检查「是否克隆」之前就清掉 `pendingSurface.valid` 导致解克隆后不再自动转竖屏的问题；克隆期间保留待旋转请求并只记一次提示日志，解克隆后自动完成旋转。
+- 修复 `EnsureMonitorSurface` 切换 MTT 原生竖屏模式失败、编码器 1.5 秒后被拉回横屏的问题：优先枚举并原样应用驱动注册的原生 `DEVMODE`（MTT 原生竖屏 `dmDisplayOrientation` 为 `0`），优先动态应用（`flags=0`）再回退 `CDS_UPDATEREGISTRY`，不再强塞 `DM_DISPLAYORIENTATION`。
+- GUI：发送端未运行时，设备卡片明确显示「发送端未运行」并说明当前展示的是历史日志，不再把两小时前的重试记录当成正在连接；卡片新增「启动并连接」一键拉起按钮；克隆提示卡新增「解克隆放右侧」按钮。
+
+## [v1.0.2] - 2026-12-29
+
+### 新增
+
+- 应用图标：`assets/logo.svg` 风格的多分辨率 `app.ico`（16–256px），同时嵌入发送端 `opendisplay-win.exe` 与 GUI `opendisplay-win-gui.exe`。
+- GUI 无边框窗口任务栏/Alt-Tab 图标与系统托盘图标统一改用该图标。
+- 支持安装到 Windows「开始」菜单：在开始菜单程序目录创建 `OpenDisplay Win.lnk` 快捷方式（指向 GUI，自动找到同目录的发送端）。
+
+### 修复
+
+- 修复 GUI 右下角 toast 提示在 `Area` 内误用 `Layout::bottom_up` 导致卡片被拉满整窗高度、遮挡右侧内容区的问题；改为紧凑 `top_down` 布局，固定在状态栏上方右对齐。
+
 ## [v1.0.1] - 2026-12-29
 
 ### 修复

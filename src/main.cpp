@@ -11,6 +11,7 @@
 
 #pragma comment(lib, "mfplat.lib")
 
+#include "app/Config.h"
 #include "app/SenderApp.h"
 #include "app/TrayApp.h"
 #include "app/WindowLayout.h"
@@ -497,10 +498,25 @@ int main(int argc, char** argv)
         } else {
             const std::wstring snap = LocalAppDataDirW() + L"\\topology.snapshot";
             const bool saved = od::SaveTopologySnapshot(snap);
+            // If the iPad head is already extended in portrait, keep its
+            // portrait mode rather than dropping back to landscape preferred.
+            const od::DualScreenState cur = od::QueryDualScreenState();
+            const bool keepMode =
+                side != od::IpadSide::Off && !cur.ipadClonedWithPhysical && cur.ipadPresent &&
+                (cur.ipadRect.bottom - cur.ipadRect.top) > (cur.ipadRect.right - cur.ipadRect.left);
             std::string detail;
-            const bool ok = od::ApplyDualScreenLayout(side, &detail);
-            printf("dual-screen %s: %s (%s)%s\n", od::SideName(side), ok ? "ok" : "failed", detail.c_str(),
-                   saved ? ", previous topology saved" : "");
+            const bool ok = od::ApplyDualScreenLayout(side, &detail, keepMode);
+            // Remember the side in config so the tray's ReconcileDualScreen keeps
+            // it un-cloned on the chosen side across reconnects (otherwise
+            // config.ipadSide stays "off" and later reconnects can re-clone).
+            if (ok && side != od::IpadSide::Off) {
+                od::Config cfg = od::Config::Load();
+                cfg.ipadSide = side == od::IpadSide::Left ? "left" : "right";
+                cfg.Save();
+            }
+            printf("dual-screen %s: %s (%s)%s%s\n", od::SideName(side), ok ? "ok" : "failed", detail.c_str(),
+                   saved ? ", previous topology saved" : "",
+                   ok && side != od::IpadSide::Off ? ", layout saved to config" : "");
             rc = ok ? 0 : 1;
         }
     } else if (argc >= 2 && std::string(argv[1]) == "--restore-topology") {
