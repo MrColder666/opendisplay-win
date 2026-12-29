@@ -6,6 +6,11 @@
 
 - 修复 iPad 睡眠/锁屏（Bonjour 睡眠代理代答 TCP 三次握手）导致发送端 TCP 显示 `connected` 却在 `waiting for hello` 永久阻塞、唤醒 iPad 后也无法自动恢复的问题：首条 `hello` 阶段加 8 秒 `SO_RCVTIMEO`，超时自动断开按退避重拨，进入串流后恢复阻塞读。
 
+### 变更
+
+- `tools/install_start_menu.py` 改为优先定位脚本所在安装目录（或 `--dir` 指定目录）下的 `opendisplay-win-gui.exe`，不再写死工作区 `shared/` 路径，安装到任意目录后均可直接注册开始菜单快捷方式。
+- GUI 同步升至 `v1.0.4` 并以 Release 优化构建打包；发布产物统一包含 `opendisplay-win.exe`、`opendisplay-win-gui.exe`、`app.ico`、`install_start_menu.py`、`README.md`、`CHANGELOG.md` 与 `LICENSE`。
+
 ## [v1.0.3] - 2026-12-29
 
 ### 新增

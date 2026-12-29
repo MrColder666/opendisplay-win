@@ -72,21 +72,39 @@ def create_shortcut(target: str, workdir: str, lnk_path: str, description: str) 
         vfn(p_sl, 2, ctypes.c_ulong)(p_sl)  # Release
 
 
+def resolve_install_dir() -> str:
+    if "--dir" in sys.argv:
+        idx = sys.argv.index("--dir")
+        if idx + 1 >= len(sys.argv):
+            raise SystemExit("--dir requires a directory path")
+        return os.path.abspath(sys.argv[idx + 1])
+
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    candidates = [
+        script_dir,                                                   # script placed next to the exes
+        os.path.dirname(script_dir),                                  # <install>/tools/install_start_menu.py
+        os.path.abspath(os.path.join(script_dir, "..", "..", "..", "shared", "opendisplay-win")),
+    ]
+    for d in candidates:
+        if os.path.isfile(os.path.join(d, "opendisplay-win-gui.exe")):
+            return d
+    return candidates[0]
+
+
 def main() -> int:
-    workspace = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
-    shared = os.path.join(workspace, "shared", "opendisplay-win")
-    target = os.path.join(shared, "opendisplay-win-gui.exe")
+    install_dir = resolve_install_dir()
+    target = os.path.join(install_dir, "opendisplay-win-gui.exe")
     if not os.path.isfile(target):
         print(f"GUI executable not found: {target}", file=sys.stderr)
         return 1
 
     lnk_path = os.path.join(os.environ["APPDATA"], "Microsoft", "Windows", "Start Menu", "Programs", "OpenDisplay Win.lnk")
-    create_shortcut(target, shared, lnk_path, "OpenDisplay Win - iPad 副屏控制面板")
-    print("Created:", lnk_path, f"({os.path.getsize(lnk_path)} bytes)")
+    create_shortcut(target, install_dir, lnk_path, "OpenDisplay Win - iPad 副屏控制面板")
+    print("Created:", lnk_path, f"({os.path.getsize(lnk_path)} bytes) -> {target}")
 
     subprocess.run([os.path.join(os.environ["WINDIR"], "System32", "ie4uinit.exe"), "-show"], capture_output=True)
     if "--launch" in sys.argv:
-        r = ctypes.windll.shell32.ShellExecuteW(None, "open", lnk_path, None, shared, 1)
+        r = ctypes.windll.shell32.ShellExecuteW(None, "open", lnk_path, None, install_dir, 1)
         print("ShellExecute result:", r)
         if r <= 32:
             return 2
