@@ -8,6 +8,7 @@
 
 ### 修复
 
+- 修复 MTT 驱动 disable/enable 重载后 GDI 设备名（`\\.\DISPLAYn`）重排导致把 iPad 竖屏分辨率/旋转误设到物理主屏的问题：`ExistingMonitor` 全部改模式/方向/位置/刷新率入口增加硬保护，凡带 `PRIMARY` 标志或 adapter 不是 MTT（`Virtual Display Driver`/`MttVDD`/`MTT`）的目标一律拒绝并记日志。
 - 修复未启用副屏（甚至未运行 OpenDisplay）时，MTT 虚拟驱动因配置中残留 `<count>1</count>` 在显示器重枚举/重启后自行把虚拟屏接回桌面，导致新打开的应用窗口全部跑到主屏右侧不可见的虚拟桌面坐标里的问题：
   - 退出 OpenDisplay（`ShutdownMttVddForExit`）统一走 `DisableIdleMttVdd`：完整拆除虚拟头、从活动 CCD 拓扑摘除 MTT 路径并持久化、把驱动 `<count>` 归零并持久化，不再只拆桌面而留 `<count>=1` 隐患。
   - 拆屏完成（CDS detach）及托盘启动检测到残留头时自动调用窗口救援，把所有中心点不在当前任何活动显示器上或可见面积不足 1/4 的应用窗口拉回主屏居中；最小化窗口保留最小化状态但修正其 `rcNormalPosition` 恢复坐标，防止下次恢复再跳回虚拟屏。

@@ -1,7 +1,10 @@
 #include "display/ExistingMonitor.h"
 
+#include "app/Log.h"
+
 #include <atomic>
 #include <cwchar>
+#include <cwctype>
 
 namespace od {
 
@@ -14,6 +17,61 @@ bool DeviceLooksLikeMtt(const DISPLAY_DEVICEW& dev)
         return true;
     if (wcsstr(dev.DeviceString, L"VDD by MTT") != nullptr)
         return true;
+    return false;
+}
+
+
+// HARD SAFETY GUARD: never apply a mode / rotation / position / refresh change
+// to anything other than the MTT virtual adapter itself. After a driver
+// disable/enable reload Windows renumbers \\.\DISPLAYn; a stale "DISPLAY1"
+// that used to mean MTT can now be the physical primary panel (that exact race
+// once rotated the laptop screen into 1632x2352).
+bool ContainsCi(const std::wstring& haystack, const wchar_t* needle)
+{
+    if (!needle || !*needle)
+        return false;
+    std::wstring h = haystack, n = needle;
+    for (auto& c : h) c = static_cast<wchar_t>(towlower(c));
+    for (auto& c : n) c = static_cast<wchar_t>(towlower(c));
+    return h.find(n) != std::wstring::npos;
+}
+
+bool IsSafeMttModeTarget(const std::wstring& deviceName, bool requireAttached)
+{
+    if (deviceName.empty())
+        return false;
+    for (DWORD i = 0; ; ++i) {
+        DISPLAY_DEVICEW adapter{};
+        adapter.cb = sizeof(adapter);
+        if (!EnumDisplayDevicesW(nullptr, i, &adapter, 0))
+            break;
+        if (deviceName != adapter.DeviceName)
+            continue;
+
+        const DWORD flags = adapter.StateFlags;
+        if (flags & DISPLAY_DEVICE_PRIMARY_DEVICE) {
+            Logf("guard", "REFUSED display change on %ls: it is the PRIMARY display (%ls)\n",
+                 deviceName.c_str(), adapter.DeviceString);
+            return false;
+        }
+        const bool isMttString = ContainsCi(adapter.DeviceString, L"Virtual Display Driver") ||
+                                 ContainsCi(adapter.DeviceString, L"MttVDD") ||
+                                 ContainsCi(adapter.DeviceString, L"MTT") ||
+                                 ContainsCi(adapter.DeviceID, L"MTT1337") ||
+                                 ContainsCi(adapter.DeviceID, L"MttVDD");
+        if (!isMttString) {
+            Logf("guard", "REFUSED display change on %ls: adapter '%ls' is not MTT\n",
+                 deviceName.c_str(), adapter.DeviceString);
+            return false;
+        }
+        if (requireAttached && !(flags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP)) {
+            Logf("guard", "REFUSED display change on %ls: MTT not attached to desktop\n",
+                 deviceName.c_str());
+            return false;
+        }
+        return true;
+    }
+    Logf("guard", "REFUSED display change on %ls: device not found\n", deviceName.c_str());
     return false;
 }
 
@@ -123,6 +181,8 @@ bool AttachMonitorToDesktop(const std::wstring& deviceName, uint32_t width, uint
 {
     if (deviceName.empty() || width == 0 || height == 0)
         return false;
+    if (!IsSafeMttModeTarget(deviceName, /*requireAttached=*/false))
+        return false;
 
     DEVMODEW dm{};
     dm.dmSize = sizeof(dm);
@@ -168,6 +228,8 @@ bool SetMonitorDesktopPosition(const std::wstring& deviceName, int posX, int pos
 {
     if (deviceName.empty())
         return false;
+    if (!IsSafeMttModeTarget(deviceName, /*requireAttached=*/true))
+        return false;
     DEVMODEW dm{};
     dm.dmSize = sizeof(dm);
     if (!EnumDisplaySettingsW(deviceName.c_str(), ENUM_CURRENT_SETTINGS, &dm))
@@ -192,6 +254,8 @@ bool SetMonitorDesktopPosition(const std::wstring& deviceName, int posX, int pos
 bool EnsureMonitorRefresh(const std::wstring& deviceName, uint32_t fps)
 {
     if (fps == 0)
+        return false;
+    if (!IsSafeMttModeTarget(deviceName, /*requireAttached=*/true))
         return false;
     DEVMODEW dm{};
     dm.dmSize = sizeof(dm);
@@ -218,6 +282,8 @@ bool EnsureMonitorMode(const std::wstring& deviceName, uint32_t width, uint32_t 
 
 bool EnsureMonitorLandscapeOrientation(const std::wstring& deviceName)
 {
+    if (!IsSafeMttModeTarget(deviceName, /*requireAttached=*/true))
+        return false;
     DEVMODEW dm{};
     dm.dmSize = sizeof(dm);
     if (!EnumDisplaySettingsW(deviceName.c_str(), ENUM_CURRENT_SETTINGS, &dm))
@@ -266,6 +332,8 @@ bool EnsureMonitorModeOriented(const std::wstring& deviceName, uint32_t width, u
 {
     if (deviceName.empty() || width == 0 || height == 0)
         return false;
+    if (!IsSafeMttModeTarget(deviceName, /*requireAttached=*/true))
+        return false;
     DEVMODEW dm{};
     dm.dmSize = sizeof(dm);
     if (!EnumDisplaySettingsW(deviceName.c_str(), ENUM_CURRENT_SETTINGS, &dm))
@@ -303,6 +371,8 @@ bool EnsureMonitorModeOriented(const std::wstring& deviceName, uint32_t width, u
 bool EnsureMonitorNativeMode(const std::wstring& deviceName, uint32_t width, uint32_t height, uint32_t fps)
 {
     if (deviceName.empty() || width == 0 || height == 0)
+        return false;
+    if (!IsSafeMttModeTarget(deviceName, /*requireAttached=*/true))
         return false;
 
     DEVMODEW exact{};
@@ -375,6 +445,10 @@ bool EnsureMonitorSurface(const std::wstring& deviceName, uint32_t surfaceW, uin
     };
     if (deviceName.empty() || surfaceW == 0 || surfaceH == 0) {
         say("invalid request");
+        return false;
+    }
+    if (!IsSafeMttModeTarget(deviceName, /*requireAttached=*/true)) {
+        say("refused: device is not an attached non-primary MTT virtual monitor");
         return false;
     }
 
