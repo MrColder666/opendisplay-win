@@ -75,6 +75,12 @@ DualScreenState QueryDualScreenState();
 // stepped down a resolution), and re-arranging it must not undo that.
 bool ApplyDualScreenLayout(IpadSide side, std::string* detail, bool keepCurrentMode = false);
 
+// Removes the iPad/MTT virtual head from the active desktop topology (keeping
+// every physical screen untouched) and saves the result to the CCD database.
+// Used when no secondary display is enabled so Windows never places windows on
+// an unreachable virtual monitor. Safe no-op when the head is already absent.
+bool RemoveIpadHeadFromTopology(std::string* detail);
+
 // True when the head already sits where `want` asks for it: extended (never
 // cloned), flush against the primary's left/right edge and top aligned. Used
 // to decide whether a display change needs the layout re-applied, so a user

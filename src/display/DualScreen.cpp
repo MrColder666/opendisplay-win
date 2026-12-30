@@ -556,6 +556,73 @@ bool ApplyDualScreenLayout(IpadSide side, std::string* detail, bool keepCurrentM
     return true;
 }
 
+bool RemoveIpadHeadFromTopology(std::string* detail)
+{
+    auto say = [&](const std::string& text) {
+        if (detail)
+            *detail = text;
+    };
+    RawConfig active;
+    if (!QueryRaw(QDC_ONLY_ACTIVE_PATHS, active)) {
+        say("QueryDisplayConfig(active) failed");
+        return false;
+    }
+    std::vector<ScreenPath> activePaths;
+    for (const DISPLAYCONFIG_PATH_INFO& p : active.paths) {
+        ScreenPath sp;
+        ResolveNames(sp, p);
+        FillModes(sp, active, p);
+        activePaths.push_back(std::move(sp));
+    }
+    bool haveIpad = false;
+    for (const ScreenPath& sp : activePaths)
+        if (IsIpadPath(sp))
+            haveIpad = true;
+    if (!haveIpad) {
+        say("iPad/MTT head not in the active topology (nothing to remove)");
+        return true;
+    }
+
+    std::vector<DISPLAYCONFIG_PATH_INFO> outPaths;
+    std::vector<DISPLAYCONFIG_MODE_INFO> outModes;
+    auto pushMode = [&](const DISPLAYCONFIG_MODE_INFO& m) -> UINT32 {
+        outModes.push_back(m);
+        return static_cast<UINT32>(outModes.size() - 1);
+    };
+    for (size_t i = 0; i < active.paths.size(); ++i) {
+        const DISPLAYCONFIG_PATH_INFO& p = active.paths[i];
+        if (IsIpadPath(activePaths[i]))
+            continue;
+        DISPLAYCONFIG_PATH_INFO np = p;
+        const UINT32 srcIdx = p.sourceInfo.modeInfoIdx;
+        const UINT32 tgtIdx = p.targetInfo.modeInfoIdx;
+        np.sourceInfo.modeInfoIdx = kInvalidIdx;
+        np.targetInfo.modeInfoIdx = kInvalidIdx;
+        if (srcIdx != kInvalidIdx && srcIdx < active.modes.size())
+            np.sourceInfo.modeInfoIdx = pushMode(active.modes[srcIdx]);
+        if (tgtIdx != kInvalidIdx && tgtIdx < active.modes.size())
+            np.targetInfo.modeInfoIdx = pushMode(active.modes[tgtIdx]);
+        outPaths.push_back(np);
+    }
+    if (outPaths.empty()) {
+        say("refusing to remove every display path");
+        return false;
+    }
+
+    const LONG rc = SetDisplayConfig(static_cast<UINT32>(outPaths.size()), outPaths.data(),
+                                     static_cast<UINT32>(outModes.size()), outModes.data(),
+                                     SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES |
+                                         SDC_SAVE_TO_DATABASE);
+    if (rc != ERROR_SUCCESS) {
+        char buf[160];
+        snprintf(buf, sizeof(buf), "SetDisplayConfig(remove iPad head) failed (error %ld)", rc);
+        say(buf);
+        return false;
+    }
+    say("iPad/MTT head removed from the active desktop topology and saved");
+    return true;
+}
+
 bool IsHeadArranged(const DualScreenState& st, IpadSide want, std::string* why)
 {
     auto say = [&](const char* text) {

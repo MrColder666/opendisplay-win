@@ -1,8 +1,10 @@
 #include "display/MttVddSettings.h"
 
 #include "display/ExistingMonitor.h"
+#include "display/DualScreen.h"
 
 #include "app/Log.h"
+#include "app/WindowLayout.h"
 
 #include <windows.h>
 
@@ -2288,6 +2290,7 @@ bool TearDownMttVdd(const std::string& logTag)
             Logf(logTag, "mtt: %s\n", persist.c_str());
         else
             Logf(logTag, "mtt: persist detached topology failed (%s)\n", persist.c_str());
+        (void)RescueWindowsToPrimaryDesktop();
         return true;
     }
 
@@ -2595,28 +2598,93 @@ void BeginMttShutdown()
     g_mttShuttingDown = true;
 }
 
+// Write <monitors><count>0</count> into vdd_settings.xml WITHOUT restarting the
+// driver (pnputil restart needs admin and briefly blanks screens). With the head
+// already removed from the active CCD topology, this stops the driver from
+// auto-creating a virtual monitor on the next reload, reboot or enumeration.
+bool PersistMonitorCountZeroNoReload(std::string& detail)
+{
+    const std::wstring path = FindLiveSettingsPath();
+    if (path.empty()) {
+        detail = "live settings missing";
+        return false;
+    }
+    std::string xml;
+    if (!ReadFileUtf8(path, xml)) {
+        detail = "failed to read live settings";
+        return false;
+    }
+    const int cur = ParseMonitorCount(xml);
+    if (cur <= 0) {
+        detail = "driver monitor count already 0";
+        return true;
+    }
+    const std::string rewritten = ReplaceMonitorCountXml(xml, 0);
+    if (rewritten.empty()) {
+        detail = "malformed XML (no <monitors>)";
+        return false;
+    }
+    if (!WriteFileUtf8Atomic(path, rewritten)) {
+        char buf[80];
+        snprintf(buf, sizeof(buf), "write count=0 failed (err=%lu)", static_cast<unsigned long>(GetLastError()));
+        detail = buf;
+        return false;
+    }
+    detail = "driver monitor count persisted 1->0 (applies on next driver reload)";
+    return true;
+}
+
+int RescueWindowsToPrimaryDesktop()
+{
+    const HMONITOR primary = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    RECT work{0, 0, 1920, 1080};
+    if (primary && GetMonitorInfoW(primary, &mi))
+        work = mi.rcWork;
+    return RescueOffscreenWindowsToPrimary(work);
+}
+
+bool DisableIdleMttVdd(const std::string& logTag)
+{
+    CancelPendingMttVddTeardown();
+    std::lock_guard<std::recursive_mutex> topoLock(MttTopoMutex());
+
+    ExistingMonitor mon{};
+    if (FindMttVirtualMonitor(mon) && MttHeadOwned()) {
+        (void)SaveMttDisplayTopology(logTag);
+        (void)TearDownMttVdd(logTag); // CDS detach + DB persist (+ rescues windows)
+    }
+
+    std::string topoDetail;
+    const bool topoOk = RemoveIpadHeadFromTopology(&topoDetail);
+    Logf(logTag, "mtt: idle topology cleanup: %s\n", topoDetail.c_str());
+
+    std::string xmlDetail;
+    const bool xmlOk = PersistMonitorCountZeroNoReload(xmlDetail);
+    Logf(logTag, "mtt: driver count zero: %s\n", xmlDetail.c_str());
+
+    // Once detached, forget the ownership marker so a future attach cleanly
+    // re-marks the head as ours.
+    if (!FindMttVirtualMonitor(mon))
+        SetMttHeadOwned(false, nullptr);
+
+    const int rescued = RescueWindowsToPrimaryDesktop();
+    if (rescued > 0)
+        Logf(logTag, "mtt: rescued %d window(s) from off-desktop positions to the primary screen\n", rescued);
+    return topoOk && xmlOk;
+}
+
 bool ShutdownMttVddForExit(const std::string& logTag)
 {
     g_mttShuttingDown = true;
-    CancelPendingMttVddTeardown(); // outside the topology lock (joins grace worker)
-    std::lock_guard<std::recursive_mutex> topoLock(MttTopoMutex());
-    ExistingMonitor mon{};
-    if (!FindMttVirtualMonitor(mon)) {
-        Logf(logTag, "mtt: exit - no MTT head on the desktop\n");
-        return true;
-    }
-    if (!MttHeadOwned()) {
-        Logf(logTag, "mtt: exit - MTT head %ls was not created by OpenDisplay, leaving it\n",
-             mon.deviceName.c_str());
-        return true;
-    }
-    Logf(logTag, "mtt: exit - tearing down MTT head %ls\n", mon.deviceName.c_str());
-    (void)SaveMttDisplayTopology(logTag);
-    return TearDownMttVdd(logTag);
+    Logf(logTag, "mtt: exit - disabling idle MTT virtual display so it cannot capture windows\n");
+    return DisableIdleMttVdd(logTag);
 }
 
 void AdoptStaleMttHeadAtStartup(const std::string& logTag, int graceMs)
 {
+    (void)RescueWindowsToPrimaryDesktop();
     ExistingMonitor mon{};
     if (!FindMttVirtualMonitor(mon))
         return;

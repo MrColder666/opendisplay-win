@@ -61,6 +61,13 @@ bool SendWindowToIpad(HWND hwnd, const RECT& ipadRect, const RECT& primaryRect, 
 // the place it came from when it is known. Returns how many were moved.
 int RecallWindowsFromIpad(const RECT& ipadRect, const RECT& primaryRect);
 
+// Pulls application windows whose centre (or usable area) is outside every
+// currently active display back onto `primaryWork` (e.g. a virtual monitor
+// that disappeared or an unreachable virtual desktop coordinate). Minimised
+// windows keep their state, but their restore position is corrected. Returns
+// how many windows were rescued.
+int RescueOffscreenWindowsToPrimary(const RECT& primaryWork);
+
 // Arranges the windows that are on the iPad head: one fills it, two split it,
 // more share it. A portrait head stacks them top to bottom, a landscape one
 // side by side. Returns how many were placed.

@@ -177,6 +177,7 @@ int main(int argc, char** argv)
                   command == "--dump-mtt-edid" ||
                   command == "--set-mtt-monitor-count" ||
                   command == "--teardown-mtt-vdd" || command == "--ensure-mtt-vdd" ||
+                  command == "--restore-main-desktop" ||
                   command == "--probe-encoder" || command == "--preflight" ||
                   command == "--list-screens" || command == "--dual-screen" ||
                   command == "--restore-topology" || command == "--snapshot-windows" ||
@@ -283,6 +284,12 @@ int main(int argc, char** argv)
         // Verify last-client teardown path without an iPad session.
         bool ok = od::TearDownMttVdd("cli");
         printf("teardown-mtt-vdd: %s\n", ok ? "ok" : "failed");
+        rc = ok ? 0 : 1;
+    } else if (argc >= 2 && std::string(argv[1]) == "--restore-main-desktop") {
+        // Disable the idle MTT virtual display (desktop topology + driver count=0)
+        // and bring stranded application windows back to the main monitor.
+        const bool ok = od::DisableIdleMttVdd("restore-main-desktop");
+        printf("restore-main-desktop: %s\n", ok ? "ok" : "partial");
         rc = ok ? 0 : 1;
     } else if (argc >= 2 && std::string(argv[1]) == "--ensure-mtt-vdd") {
         bool ok = od::EnsureMttVddAttached("cli");

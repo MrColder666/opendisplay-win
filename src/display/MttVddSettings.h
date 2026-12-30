@@ -198,4 +198,17 @@ bool ShutdownMttVddForExit(const std::string& logTag);
 // once - and arm a grace teardown so it does not linger without an iPad.
 void AdoptStaleMttHeadAtStartup(const std::string& logTag, int graceMs);
 
+// Moves application windows that sit outside every active monitor (or mostly
+// outside them, e.g. left behind on a detached virtual screen) back onto the
+// primary monitor's work area. Returns how many windows were rescued.
+int RescueWindowsToPrimaryDesktop();
+
+// Full "secondary screen not in use" reset: detaches the MTT head from the
+// desktop, removes any MTT path left in the active CCD topology (persisted to
+// the display database), writes <count>0</count> into the driver XML without
+// forcing a driver reload (so future reloads/reboots no longer auto-spawn a
+// virtual monitor while OpenDisplay is closed), and rescues stranded windows
+// back onto the primary screen. Never pops a UAC prompt.
+bool DisableIdleMttVdd(const std::string& logTag);
+
 } // namespace od

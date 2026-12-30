@@ -316,6 +316,140 @@ int RecallWindowsFromIpad(const RECT& ipadRect, const RECT& primaryRect)
     return moved;
 }
 
+namespace {
+
+std::vector<RECT> ActiveMonitorRects()
+{
+    std::vector<RECT> rects;
+    struct Ctx {
+        std::vector<RECT>* rects;
+    } ctx{&rects};
+    EnumDisplayMonitors(
+        nullptr, nullptr,
+        [](HMONITOR mon, HDC, LPRECT, LPARAM lp) -> BOOL {
+            auto* c = reinterpret_cast<Ctx*>(lp);
+            MONITORINFO mi{};
+            mi.cbSize = sizeof(mi);
+            if (GetMonitorInfoW(mon, &mi) && mi.rcMonitor.right > mi.rcMonitor.left &&
+                mi.rcMonitor.bottom > mi.rcMonitor.top)
+                c->rects->push_back(mi.rcMonitor);
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&ctx));
+    return rects;
+}
+
+bool PointInRects(POINT pt, const std::vector<RECT>& rects)
+{
+    for (const RECT& r : rects)
+        if (pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom)
+            return true;
+    return false;
+}
+
+bool RectMostlyVisible(const RECT& r, const std::vector<RECT>& rects)
+{
+    const long long area = static_cast<long long>(r.right - r.left) *
+                           static_cast<long long>(r.bottom - r.top);
+    if (area <= 0)
+        return true;
+    long long best = 0;
+    for (const RECT& m : rects) {
+        RECT inter{};
+        if (IntersectRect(&inter, &r, &m)) {
+            const long long a = static_cast<long long>(inter.right - inter.left) *
+                                static_cast<long long>(inter.bottom - inter.top);
+            if (a > best)
+                best = a;
+        }
+    }
+    return best * 4 >= area;
+}
+
+} // namespace
+
+int RescueOffscreenWindowsToPrimary(const RECT& primaryWork)
+{
+    const std::vector<RECT> monitors = ActiveMonitorRects();
+    if (monitors.empty())
+        return 0;
+    const LONG pw = primaryWork.right - primaryWork.left;
+    const LONG ph = primaryWork.bottom - primaryWork.top;
+    if (pw <= 0 || ph <= 0)
+        return 0;
+
+    int moved = 0;
+    for (HWND hwnd = GetTopWindow(nullptr); hwnd; hwnd = GetNextWindow(hwnd, GW_HWNDNEXT)) {
+        if (!IsCandidate(hwnd) || !IsWindow(hwnd))
+            continue;
+
+        WINDOWPLACEMENT wp{};
+        wp.length = sizeof(wp);
+        const bool haveWp = GetWindowPlacement(hwnd, &wp) != 0;
+
+        if (IsIconic(hwnd)) {
+            // Minimised windows report (-32000,-32000) as their window rect; only
+            // fix the normal restore rectangle so restoring later lands on the
+            // primary screen instead of a phantom virtual display.
+            if (haveWp) {
+                const RECT& nr = wp.rcNormalPosition;
+                const LONG nw = nr.right - nr.left;
+                const LONG nh = nr.bottom - nr.top;
+                POINT c{(nr.left + nr.right) / 2, (nr.top + nr.bottom) / 2};
+                if (!PointInRects(c, monitors)) {
+                    RECT dest{};
+                    dest.left = primaryWork.left + (pw - std::min(nw, pw)) / 2;
+                    dest.top = primaryWork.top + (ph - std::min(nh, ph)) / 2;
+                    dest.right = dest.left + std::min(nw, pw);
+                    dest.bottom = dest.top + std::min(nh, ph);
+                    wp.rcNormalPosition = dest;
+                    (void)SetWindowPlacement(hwnd, &wp);
+                    ++moved;
+                }
+            }
+            continue;
+        }
+
+        RECT r{};
+        if (!GetWindowRect(hwnd, &r))
+            continue;
+        POINT center{(r.left + r.right) / 2, (r.top + r.bottom) / 2};
+        const bool offDesktop = !PointInRects(center, monitors);
+        if (!offDesktop && RectMostlyVisible(r, monitors))
+            continue;
+
+        // Window is on an unreachable virtual monitor or dead desktop area.
+        LONG w = std::min<LONG>(r.right - r.left, pw);
+        LONG h = std::min<LONG>(r.bottom - r.top, ph);
+        if (w < 120)
+            w = std::min<LONG>(pw, 800);
+        if (h < 100)
+            h = std::min<LONG>(ph, 600);
+        const LONG step = (moved % 8) * 28;
+        LONG x = primaryWork.left + (pw - w) / 2 + step;
+        LONG y = primaryWork.top + (ph - h) / 2 + step / 2;
+        if (x + w > primaryWork.right)
+            x = primaryWork.right - w;
+        if (y + h > primaryWork.bottom)
+            y = primaryWork.bottom - h;
+
+        if (IsZoomed(hwnd))
+            ShowWindow(hwnd, SW_RESTORE);
+        if (SetWindowPos(hwnd, HWND_TOP, x, y, w, h, SWP_NOACTIVATE) != 0) {
+            ++moved;
+            if (haveWp) {
+                wp.showCmd = SW_SHOWNORMAL;
+                wp.rcNormalPosition.left = x;
+                wp.rcNormalPosition.top = y;
+                wp.rcNormalPosition.right = x + w;
+                wp.rcNormalPosition.bottom = y + h;
+                (void)SetWindowPlacement(hwnd, &wp);
+            }
+        }
+    }
+    return moved;
+}
+
 int TileWindowsOnIpad(const RECT& ipadRect)
 {
     std::vector<WindowEntry> on;
